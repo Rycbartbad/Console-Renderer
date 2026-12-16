@@ -56,6 +56,7 @@ struct Texture {
     int atlas_tile_h = 0;
     bool mag_nearest = false;
     bool alpha_nearest = true;
+    bool is_linear_data = false; // Set for linear-encoded maps (e.g. tangent-space normal maps)
 
   private:
     // Share bounded parsing and sample validation between color and opacity maps.
@@ -154,6 +155,7 @@ struct Texture {
     [[nodiscard]] inline bool valid_linear_cache() const;
     inline void generate_mipmaps();
     inline float sample_alpha_lod(float u, float v, float lod) const;
+    inline void sample_rgb01_lod(float u, float v, float lod, float& out_r, float& out_g, float& out_b) const;
     inline void sample_linear_rgb_lod(float u, float v, float lod, float& out_r, float& out_g, float& out_b) const;
     inline void sample_linear_rgb_lod_dither(float u, float v, float lod, int px, int py, float& out_r, float& out_g, float& out_b) const;
     inline void sample_linear_rgb_lod_dither_fast(float u, float v, float lod, int px, int py, float& out_r, float& out_g, float& out_b) const;

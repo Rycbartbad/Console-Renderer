@@ -1679,7 +1679,7 @@ scan_draw_binned_pbr_soa_impl(Screen& s,
         if constexpr (DoNormalMap) {
             if (normal_tex) {
                 float mr_x, mr_y, mr_z;
-                normal_tex->sample_rgb01(u, v, mr_x, mr_y, mr_z);
+                normal_tex->sample_rgb01_lod(u, v, mip_lod, mr_x, mr_y, mr_z);
                 const float map_x = (mr_x * 2.0f - 1.0f) * norm_scale;
                 const float map_y = (mr_y * 2.0f - 1.0f) * norm_scale;
                 const float map_z = mr_z * 2.0f - 1.0f;
@@ -1909,7 +1909,7 @@ scan_draw_binned_pbr_soa_impl(Screen& s,
     const bool albedo_avx2_fast = Matte || (albedo_tex && batch.albedo_avx2_fast);
     // Even without valid UVs, the scalar path samples bound textures at (0,0).
     // Store that fallback for active lanes instead of reading uninitialized arrays.
-    const bool need_lod_arr = do_alpha || (albedo_tex && !albedo_avx2_fast);
+    const bool need_lod_arr = do_alpha || (albedo_tex && !albedo_avx2_fast) || (DoNormalMap && normal_tex && do_mip);
     const bool need_uv_arr = need_lod_arr || (DoNormalMap && normal_tex) || !const_mat ||
                              (em_str > 0.0f && em_tex);
     const int dw0_dx32 = (int)dw0_dx, dw1_dx32 = (int)dw1_dx, dw2_dx32 = (int)dw2_dx;
@@ -2058,7 +2058,7 @@ scan_draw_binned_pbr_soa_impl(Screen& s,
                                     while (m) {
                                         const int lane = std::countr_zero((unsigned)m);
                                         m &= m - 1;
-                                        normal_tex->sample_rgb01(uu[lane], vv[lane], mrx[lane], mry[lane], mrz[lane]);
+                                        normal_tex->sample_rgb01_lod(uu[lane], vv[lane], ll[lane], mrx[lane], mry[lane], mrz[lane]);
                                     }
                                     const __m256 v_two = _mm256_set1_ps(2.0f);
                                     const __m256 v_ns = _mm256_set1_ps(norm_scale);
@@ -2110,111 +2110,107 @@ scan_draw_binned_pbr_soa_impl(Screen& s,
                                         }
                                     }
                                     const bool use_mips = (do_mip && albedo_tex->lin_mip_count > 1);
-                                    __m256i v_w, v_h, v_off, v_lvl = _mm256_setzero_si256();
-                                    __m256 v_clamped_lod = v8_zero;
-                                    if (use_mips) {
-                                        const int max_l = albedo_tex->lin_mip_count - 1;
-                                        v_clamped_lod = _mm256_min_ps(_mm256_max_ps(v_lod, v8_zero), _mm256_set1_ps((float)max_l));
-                                        const __m256i v_l0 = _mm256_cvttps_epi32(v_clamped_lod);
-                                        const __m256 v_frac = _mm256_sub_ps(v_clamped_lod, _mm256_cvtepi32_ps(v_l0));
-                                        const float dt0 = MIP_DITHER2[(x & 1) | dy_bit];
-                                        const float dt1 = MIP_DITHER2[((x + 1) & 1) | dy_bit];
-                                        const __m256 v_dt = _mm256_set_ps(dt1, dt0, dt1, dt0, dt1, dt0, dt1, dt0);
-                                        const __m256i v_inc = _mm256_and_si256(
-                                            _mm256_cmpgt_epi32(_mm256_set1_epi32(max_l), v_l0),
-                                            _mm256_castps_si256(_mm256_cmp_ps(v_frac, v_dt, _CMP_GT_OQ)));
-                                        v_lvl = _mm256_sub_epi32(v_l0, v_inc);
-                                        v_w = _mm256_i32gather_epi32(albedo_tex->mip_w, v_lvl, 4);
-                                        v_h = _mm256_i32gather_epi32(albedo_tex->mip_h, v_lvl, 4);
-                                        v_off = _mm256_i32gather_epi32(albedo_tex->mip_off, v_lvl, 4);
-                                    } else {
-                                        v_w = _mm256_set1_epi32(albedo_tex->width);
-                                        v_h = _mm256_set1_epi32(albedo_tex->height);
-                                        v_off = _mm256_setzero_si256();
-                                    }
-                                    const __m256 v_uf = _mm256_mul_ps(v_tu, _mm256_cvtepi32_ps(v_w));
-                                    const __m256 v_vf = _mm256_mul_ps(v_tv, _mm256_cvtepi32_ps(v_h));
-                                    const __m256 v_fx = _mm256_sub_ps(v_uf, _mm256_set1_ps(0.5f));
-                                    const __m256 v_fy = _mm256_sub_ps(v_vf, _mm256_set1_ps(0.5f));
-                                    const __m256 v_flx = _mm256_floor_ps(v_fx);
-                                    const __m256 v_fly = _mm256_floor_ps(v_fy);
-                                    __m256i v_x0 = _mm256_cvttps_epi32(v_flx);
-                                    __m256i v_y0 = _mm256_cvttps_epi32(v_fly);
-                                    __m256 v_tx = _mm256_sub_ps(v_fx, v_flx);
-                                    __m256 v_ty = _mm256_sub_ps(v_fy, v_fly);
-                                    if (albedo_tex->mag_nearest && use_mips) {
-                                        const __m256 v_is_l0 = _mm256_castsi256_ps(_mm256_cmpeq_epi32(v_lvl, _mm256_setzero_si256()));
-                                        const __m256 v_sh0 = _mm256_sub_ps(_mm256_set1_ps(4.0f),
-                                                                           _mm256_mul_ps(_mm256_set1_ps(3.0f), _mm256_min_ps(v_clamped_lod, v8_one)));
-                                        const __m256 v_sh = _mm256_blendv_ps(v8_one, v_sh0, v_is_l0);
-                                        const __m256 v_half = _mm256_set1_ps(0.5f);
-                                        v_tx = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(v_tx, v_half), v_sh), v_half), v8_zero), v8_one);
-                                        v_ty = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(v_ty, v_half), v_sh), v_half), v8_zero), v8_one);
-                                    }
+                                    const int max_l = use_mips ? (albedo_tex->lin_mip_count - 1) : 0;
+                                    const __m256 v_clamped_lod = use_mips ? _mm256_min_ps(_mm256_max_ps(v_lod, v8_zero), _mm256_set1_ps((float)max_l)) : v8_zero;
+                                    const __m256i v_l0 = use_mips ? _mm256_cvttps_epi32(v_clamped_lod) : _mm256_setzero_si256();
+                                    const __m256 v_frac = use_mips ? _mm256_sub_ps(v_clamped_lod, _mm256_cvtepi32_ps(v_l0)) : v8_zero;
+                                    const __m256i v_l1 = use_mips ? _mm256_min_epi32(_mm256_add_epi32(v_l0, _mm256_set1_epi32(1)), _mm256_set1_epi32(max_l)) : _mm256_setzero_si256();
+                                    const int32_t* flat = reinterpret_cast<const int32_t*>(albedo_tex->lin_flat.data());
                                     const __m256i v_one_i = _mm256_set1_epi32(1);
                                     const __m256i v_zero_i = _mm256_setzero_si256();
-                                    const __m256i v_wm1 = _mm256_sub_epi32(v_w, v_one_i);
-                                    const __m256i v_hm1 = _mm256_sub_epi32(v_h, v_one_i);
-                                    __m256i v_x1 = _mm256_add_epi32(v_x0, v_one_i);
-                                    __m256i v_y1 = _mm256_add_epi32(v_y0, v_one_i);
-                                    if (albedo_tex->atlas_tile_w > 0 && albedo_tex->atlas_tile_h > 0) {
-                                        const __m256i v_pxc = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvttps_epi32(v_uf), v_zero_i), v_wm1);
-                                        const __m256i v_pyc = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvttps_epi32(v_vf), v_zero_i), v_hm1);
-                                        const __m256i v_tw_mask = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_tw_mask, v_lvl, 4) : _mm256_set1_epi32(albedo_tex->mip_tw_mask[0]);
-                                        const __m256i v_tw_m1 = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_tw_m1, v_lvl, 4) : _mm256_set1_epi32(albedo_tex->mip_tw_m1[0]);
-                                        const __m256i v_th_mask = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_th_mask, v_lvl, 4) : _mm256_set1_epi32(albedo_tex->mip_th_mask[0]);
-                                        const __m256i v_th_m1 = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_th_m1, v_lvl, 4) : _mm256_set1_epi32(albedo_tex->mip_th_m1[0]);
-                                        const __m256i v_tmin_x = _mm256_and_si256(v_pxc, v_tw_mask);
-                                        const __m256i v_tmax_x = _mm256_min_epi32(_mm256_add_epi32(v_tmin_x, v_tw_m1), v_wm1);
-                                        const __m256i v_tmin_y = _mm256_and_si256(v_pyc, v_th_mask);
-                                        const __m256i v_tmax_y = _mm256_min_epi32(_mm256_add_epi32(v_tmin_y, v_th_m1), v_hm1);
-                                        v_x0 = _mm256_min_epi32(_mm256_max_epi32(v_x0, v_tmin_x), v_tmax_x);
-                                        v_x1 = _mm256_min_epi32(_mm256_max_epi32(v_x1, v_tmin_x), v_tmax_x);
-                                        v_y0 = _mm256_min_epi32(_mm256_max_epi32(v_y0, v_tmin_y), v_tmax_y);
-                                        v_y1 = _mm256_min_epi32(_mm256_max_epi32(v_y1, v_tmin_y), v_tmax_y);
-                                    } else if (albedo_tex->repeat) {
-                                        v_x0 = _mm256_and_si256(v_x0, v_wm1);
-                                        v_x1 = _mm256_and_si256(v_x1, v_wm1);
-                                        v_y0 = _mm256_and_si256(v_y0, v_hm1);
-                                        v_y1 = _mm256_and_si256(v_y1, v_hm1);
-                                    } else {
-                                        v_x0 = _mm256_min_epi32(_mm256_max_epi32(v_x0, v_zero_i), v_wm1);
-                                        v_x1 = _mm256_min_epi32(_mm256_max_epi32(v_x1, v_zero_i), v_wm1);
-                                        v_y0 = _mm256_min_epi32(_mm256_max_epi32(v_y0, v_zero_i), v_hm1);
-                                        v_y1 = _mm256_min_epi32(_mm256_max_epi32(v_y1, v_zero_i), v_hm1);
-                                    }
-                                    const int32_t* flat = reinterpret_cast<const int32_t*>(albedo_tex->lin_flat.data());
-                                    const __m256i v_r0 = _mm256_add_epi32(v_off, _mm256_mullo_epi32(v_y0, v_w));
-                                    const __m256i v_r1 = _mm256_add_epi32(v_off, _mm256_mullo_epi32(v_y1, v_w));
-                                    const __m256i p00 = _mm256_i32gather_epi32(flat, _mm256_add_epi32(v_r0, v_x0), 4);
-                                    const __m256i p10 = _mm256_i32gather_epi32(flat, _mm256_add_epi32(v_r0, v_x1), 4);
-                                    const __m256i p01 = _mm256_i32gather_epi32(flat, _mm256_add_epi32(v_r1, v_x0), 4);
-                                    const __m256i p11 = _mm256_i32gather_epi32(flat, _mm256_add_epi32(v_r1, v_x1), 4);
-                                    const __m256 v_otx = _mm256_sub_ps(v8_one, v_tx);
-                                    const __m256 v_oty = _mm256_sub_ps(v8_one, v_ty);
-                                    const __m256 w00 = _mm256_mul_ps(v_otx, v_oty);
-                                    const __m256 w10 = _mm256_mul_ps(v_tx, v_oty);
-                                    const __m256 w01 = _mm256_mul_ps(v_otx, v_ty);
-                                    const __m256 w11 = _mm256_mul_ps(v_tx, v_ty);
                                     const __m256i m11 = _mm256_set1_epi32(0x7FF);
-                                    auto bilerp_q = [&](__m256i c00, __m256i c10, __m256i c01, __m256i c11, __m256 sc) {
-                                        __m256 s = _mm256_mul_ps(w00, _mm256_cvtepi32_ps(c00));
-                                        s = _mm256_add_ps(s, _mm256_mul_ps(w10, _mm256_cvtepi32_ps(c10)));
-                                        s = _mm256_add_ps(s, _mm256_mul_ps(w01, _mm256_cvtepi32_ps(c01)));
-                                        s = _mm256_add_ps(s, _mm256_mul_ps(w11, _mm256_cvtepi32_ps(c11)));
-                                        return _mm256_mul_ps(s, sc);
+                                    const __m256 v_half = _mm256_set1_ps(0.5f);
+                                    auto sample_avx2_lvl = [&](__m256i v_lvl, bool allow_sharp, __m256& out_r, __m256& out_g, __m256& out_b) {
+                                        const __m256i v_w = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_w, v_lvl, 4) : _mm256_set1_epi32(albedo_tex->width);
+                                        const __m256i v_h = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_h, v_lvl, 4) : _mm256_set1_epi32(albedo_tex->height);
+                                        const __m256i v_off = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_off, v_lvl, 4) : _mm256_setzero_si256();
+                                        const __m256 v_uf = _mm256_mul_ps(v_tu, _mm256_cvtepi32_ps(v_w));
+                                        const __m256 v_vf = _mm256_mul_ps(v_tv, _mm256_cvtepi32_ps(v_h));
+                                        const __m256 v_fx = _mm256_sub_ps(v_uf, v_half);
+                                        const __m256 v_fy = _mm256_sub_ps(v_vf, v_half);
+                                        const __m256 v_flx = _mm256_floor_ps(v_fx);
+                                        const __m256 v_fly = _mm256_floor_ps(v_fy);
+                                        __m256i v_x0 = _mm256_cvttps_epi32(v_flx);
+                                        __m256i v_y0 = _mm256_cvttps_epi32(v_fly);
+                                        __m256 v_tx = _mm256_sub_ps(v_fx, v_flx);
+                                        __m256 v_ty = _mm256_sub_ps(v_fy, v_fly);
+                                        if (allow_sharp && albedo_tex->mag_nearest && use_mips) {
+                                            const __m256 v_is_l0 = _mm256_castsi256_ps(_mm256_cmpeq_epi32(v_lvl, v_zero_i));
+                                            const __m256 v_sh0 = _mm256_sub_ps(_mm256_set1_ps(4.0f),
+                                                                               _mm256_mul_ps(_mm256_set1_ps(3.0f), _mm256_min_ps(v_clamped_lod, v8_one)));
+                                            const __m256 v_sh = _mm256_blendv_ps(v8_one, v_sh0, v_is_l0);
+                                            v_tx = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(v_tx, v_half), v_sh), v_half), v8_zero), v8_one);
+                                            v_ty = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(v_ty, v_half), v_sh), v_half), v8_zero), v8_one);
+                                        }
+                                        const __m256i v_wm1 = _mm256_sub_epi32(v_w, v_one_i);
+                                        const __m256i v_hm1 = _mm256_sub_epi32(v_h, v_one_i);
+                                        __m256i v_x1 = _mm256_add_epi32(v_x0, v_one_i);
+                                        __m256i v_y1 = _mm256_add_epi32(v_y0, v_one_i);
+                                        if (albedo_tex->atlas_tile_w > 0 && albedo_tex->atlas_tile_h > 0) {
+                                            const __m256i v_pxc = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvttps_epi32(v_uf), v_zero_i), v_wm1);
+                                            const __m256i v_pyc = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvttps_epi32(v_vf), v_zero_i), v_hm1);
+                                            const __m256i v_tw_mask = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_tw_mask, v_lvl, 4) : _mm256_set1_epi32(albedo_tex->mip_tw_mask[0]);
+                                            const __m256i v_tw_m1 = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_tw_m1, v_lvl, 4) : _mm256_set1_epi32(albedo_tex->mip_tw_m1[0]);
+                                            const __m256i v_th_mask = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_th_mask, v_lvl, 4) : _mm256_set1_epi32(albedo_tex->mip_th_mask[0]);
+                                            const __m256i v_th_m1 = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_th_m1, v_lvl, 4) : _mm256_set1_epi32(albedo_tex->mip_th_m1[0]);
+                                            const __m256i v_tmin_x = _mm256_and_si256(v_pxc, v_tw_mask);
+                                            const __m256i v_tmax_x = _mm256_min_epi32(_mm256_add_epi32(v_tmin_x, v_tw_m1), v_wm1);
+                                            const __m256i v_tmin_y = _mm256_and_si256(v_pyc, v_th_mask);
+                                            const __m256i v_tmax_y = _mm256_min_epi32(_mm256_add_epi32(v_tmin_y, v_th_m1), v_hm1);
+                                            v_x0 = _mm256_min_epi32(_mm256_max_epi32(v_x0, v_tmin_x), v_tmax_x);
+                                            v_x1 = _mm256_min_epi32(_mm256_max_epi32(v_x1, v_tmin_x), v_tmax_x);
+                                            v_y0 = _mm256_min_epi32(_mm256_max_epi32(v_y0, v_tmin_y), v_tmax_y);
+                                            v_y1 = _mm256_min_epi32(_mm256_max_epi32(v_y1, v_tmin_y), v_tmax_y);
+                                        } else if (albedo_tex->repeat) {
+                                            v_x0 = _mm256_and_si256(v_x0, v_wm1);
+                                            v_x1 = _mm256_and_si256(v_x1, v_wm1);
+                                            v_y0 = _mm256_and_si256(v_y0, v_hm1);
+                                            v_y1 = _mm256_and_si256(v_y1, v_hm1);
+                                        } else {
+                                            v_x0 = _mm256_min_epi32(_mm256_max_epi32(v_x0, v_zero_i), v_wm1);
+                                            v_x1 = _mm256_min_epi32(_mm256_max_epi32(v_x1, v_zero_i), v_wm1);
+                                            v_y0 = _mm256_min_epi32(_mm256_max_epi32(v_y0, v_zero_i), v_hm1);
+                                            v_y1 = _mm256_min_epi32(_mm256_max_epi32(v_y1, v_zero_i), v_hm1);
+                                        }
+                                        const __m256i v_r0 = _mm256_add_epi32(v_off, _mm256_mullo_epi32(v_y0, v_w));
+                                        const __m256i v_r1 = _mm256_add_epi32(v_off, _mm256_mullo_epi32(v_y1, v_w));
+                                        const __m256i p00 = _mm256_i32gather_epi32(flat, _mm256_add_epi32(v_r0, v_x0), 4);
+                                        const __m256i p10 = _mm256_i32gather_epi32(flat, _mm256_add_epi32(v_r0, v_x1), 4);
+                                        const __m256i p01 = _mm256_i32gather_epi32(flat, _mm256_add_epi32(v_r1, v_x0), 4);
+                                        const __m256i p11 = _mm256_i32gather_epi32(flat, _mm256_add_epi32(v_r1, v_x1), 4);
+                                        const __m256 v_otx = _mm256_sub_ps(v8_one, v_tx);
+                                        const __m256 v_oty = _mm256_sub_ps(v8_one, v_ty);
+                                        const __m256 w00 = _mm256_mul_ps(v_otx, v_oty);
+                                        const __m256 w10 = _mm256_mul_ps(v_tx, v_oty);
+                                        const __m256 w01 = _mm256_mul_ps(v_otx, v_ty);
+                                        const __m256 w11 = _mm256_mul_ps(v_tx, v_ty);
+                                        auto bilerp_q = [&](__m256i c00, __m256i c10, __m256i c01, __m256i c11, __m256 sc) {
+                                            __m256 s = _mm256_mul_ps(w00, _mm256_cvtepi32_ps(c00));
+                                            s = _mm256_add_ps(s, _mm256_mul_ps(w10, _mm256_cvtepi32_ps(c10)));
+                                            s = _mm256_add_ps(s, _mm256_mul_ps(w01, _mm256_cvtepi32_ps(c01)));
+                                            s = _mm256_add_ps(s, _mm256_mul_ps(w11, _mm256_cvtepi32_ps(c11)));
+                                            return _mm256_mul_ps(s, sc);
+                                        };
+                                        out_r = bilerp_q(_mm256_and_si256(p00, m11), _mm256_and_si256(p10, m11),
+                                                         _mm256_and_si256(p01, m11), _mm256_and_si256(p11, m11),
+                                                         _mm256_set1_ps(base_r * (1.0f / 2047.0f)));
+                                        out_g = bilerp_q(_mm256_and_si256(_mm256_srli_epi32(p00, 11), m11),
+                                                         _mm256_and_si256(_mm256_srli_epi32(p10, 11), m11),
+                                                         _mm256_and_si256(_mm256_srli_epi32(p01, 11), m11),
+                                                         _mm256_and_si256(_mm256_srli_epi32(p11, 11), m11),
+                                                         _mm256_set1_ps(base_g * (1.0f / 2047.0f)));
+                                        out_b = bilerp_q(_mm256_srli_epi32(p00, 22), _mm256_srli_epi32(p10, 22),
+                                                         _mm256_srli_epi32(p01, 22), _mm256_srli_epi32(p11, 22),
+                                                         _mm256_set1_ps(base_b * (1.0f / 1023.0f)));
                                     };
-                                    v_albr = bilerp_q(_mm256_and_si256(p00, m11), _mm256_and_si256(p10, m11),
-                                                      _mm256_and_si256(p01, m11), _mm256_and_si256(p11, m11),
-                                                      _mm256_set1_ps(base_r * (1.0f / 2047.0f)));
-                                    v_albg = bilerp_q(_mm256_and_si256(_mm256_srli_epi32(p00, 11), m11),
-                                                      _mm256_and_si256(_mm256_srli_epi32(p10, 11), m11),
-                                                      _mm256_and_si256(_mm256_srli_epi32(p01, 11), m11),
-                                                      _mm256_and_si256(_mm256_srli_epi32(p11, 11), m11),
-                                                      _mm256_set1_ps(base_g * (1.0f / 2047.0f)));
-                                    v_albb = bilerp_q(_mm256_srli_epi32(p00, 22), _mm256_srli_epi32(p10, 22),
-                                                      _mm256_srli_epi32(p01, 22), _mm256_srli_epi32(p11, 22),
-                                                      _mm256_set1_ps(base_b * (1.0f / 1023.0f)));
+                                    sample_avx2_lvl(v_l0, true, v_albr, v_albg, v_albb);
+                                    if (use_mips && _mm256_movemask_ps(_mm256_cmp_ps(v_frac, _mm256_set1_ps(0.01f), _CMP_GT_OQ))) {
+                                        __m256 r1, g1, b1;
+                                        sample_avx2_lvl(v_l1, false, r1, g1, b1);
+                                        v_albr = _mm256_add_ps(v_albr, _mm256_mul_ps(_mm256_sub_ps(r1, v_albr), v_frac));
+                                        v_albg = _mm256_add_ps(v_albg, _mm256_mul_ps(_mm256_sub_ps(g1, v_albg), v_frac));
+                                        v_albb = _mm256_add_ps(v_albb, _mm256_mul_ps(_mm256_sub_ps(b1, v_albb), v_frac));
+                                    }
                                 } else {
                                     alignas(32) float tr[8] = {}, tg[8] = {}, tb[8] = {};
                                     int m = pass_bits;

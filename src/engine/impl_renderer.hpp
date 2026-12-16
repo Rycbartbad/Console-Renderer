@@ -86,9 +86,15 @@ Renderer::update() {
             platform::sleep_ms((int)((target - elapsed) / 1000));
         m_last_frame = std::chrono::steady_clock::now();
     }
-    // FPS from total frame time (render + sleep + overhead)
+    // FPS from total frame time (render + sleep + overhead + terminal presentation time)
     double fm = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - frame_start).count();
+    if (output == Output::Console && async_io_enabled && io_running) {
+        if (last_profile.presentation_skipped || io_had_recent_write.exchange(false, std::memory_order_relaxed)) {
+            const double term_ms = io_last_write_ms.load(std::memory_order_relaxed);
+            if (term_ms > fm) fm = term_ms;
+        }
+    }
     screen.calculate_fps(fm);
 }
 
@@ -1155,34 +1161,55 @@ Renderer::prepare_frame(const Mat4& vm) {
 
 void
 Renderer::composite_layers() {
-    if (!screen.show_fps || screen.width <= 0 || screen.height <= 0 || screen.buffer.empty())
+    if ((!screen.show_fps && hud_text.empty()) || screen.width <= 0 || screen.height <= 0 || screen.buffer.empty())
         return;
-    const std::string& text = Screen::get_fps_display();
-    const int ox = (int)(0.01f * (float)screen.width);
-    const int oy = (int)(0.01f * (float)screen.height);
-    const int ch = std::max(5, (int)((float)screen.height * 0.025f));
-    const int fh = 5;
-    const float is = (float)fh / (float)ch;
-    const Color fg_col = pack_color(Vec3(200, 200, 200));
-    for (size_t ci = 0; ci < text.size(); ++ci) {
-        unsigned char c = (unsigned char)text[ci];
-        if (c < 32 || c > 126) c = '?';
-        const int cx = ox + (int)(ci * (size_t)ch);
-        for (int oy2 = 0; oy2 < ch; ++oy2) {
-            const int py = oy + oy2;
-            if (py < 0 || py >= screen.height) continue;
-            const int fj = std::clamp((int)((float)oy2 * is), 0, fh - 1);
-            const uint8_t row_bits = s_font3x5[(c - 32) * fh + fj];
-            if (row_bits == 0) continue;
-            Color* dst_row = screen.buffer.data() + (size_t)py * (size_t)screen.width;
-            for (int ox2 = 0; ox2 < ch; ++ox2) {
-                const int px = cx + ox2;
-                if (px < 0 || px >= screen.width) continue;
-                const int fi = std::clamp((int)((float)ox2 * is), 0, fh - 1);
-                if (row_bits & (0x80 >> fi))
-                    dst_row[px] = fg_col;
+    const bool tall_px = (screen.protocol == TerminalProtocol::Ansi || screen.protocol == TerminalProtocol::AnsiFull);
+    const int scale_y = std::max(1, (int)std::lround((float)screen.height * 0.025f / 5.0f));
+    const int scale_x = tall_px ? (scale_y * 2) : scale_y;
+    const int ox = std::max(2, (int)(0.01f * (float)screen.width));
+    const int oy = std::max(1, (int)(0.01f * (float)screen.height));
+    const int glyph_h = 5 * scale_y;
+    const int adv_x = 4 * scale_x; // 3px glyph + 1px gap, integer-scaled
+    const Color fg_col = pack_color(Vec3(238, 242, 248));
+    const Color sh_col = pack_color(Vec3(18, 22, 28));
+    auto draw_str = [&](const std::string& text, int start_y) {
+        const int sh_dx = std::max(1, scale_x / 2);
+        const int sh_dy = std::max(1, scale_y / 2);
+        auto blit_pass = [&](int off_x, int off_y, Color col_px) {
+            for (size_t ci = 0; ci < text.size(); ++ci) {
+                unsigned char c = (unsigned char)text[ci];
+                if (c < 32 || c > 126) c = '?';
+                const int cx = ox + (int)(ci * (size_t)adv_x) + off_x;
+                for (int r = 0; r < 5; ++r) {
+                    const uint8_t row_bits = s_font3x5[(c - 32) * 5 + r];
+                    if (row_bits == 0) continue;
+                    for (int col = 0; col < 3; ++col) {
+                        if (!(row_bits & (0x80 >> col))) continue;
+                        const int px0 = cx + col * scale_x;
+                        const int py0 = start_y + r * scale_y + off_y;
+                        for (int dy = 0; dy < scale_y; ++dy) {
+                            const int py = py0 + dy;
+                            if ((unsigned)py >= (unsigned)screen.height) continue;
+                            Color* row = screen.buffer.data() + (size_t)py * (size_t)screen.width;
+                            for (int dx = 0; dx < scale_x; ++dx) {
+                                const int px = px0 + dx;
+                                if ((unsigned)px < (unsigned)screen.width) row[px] = col_px;
+                            }
+                        }
+                    }
+                }
             }
-        }
+        };
+        blit_pass(sh_dx, sh_dy, sh_col);
+        blit_pass(0, 0, fg_col);
+    };
+    int next_y = oy;
+    if (screen.show_fps) {
+        draw_str(Screen::get_fps_display(), next_y);
+        next_y += glyph_h + std::max(2, scale_y * 2);
+    }
+    if (!hud_text.empty()) {
+        draw_str(hud_text, next_y);
     }
 }
 
@@ -1689,8 +1716,14 @@ Renderer::io_loop() {
             io_writing = true;
             io_done_cv.notify_all();
         }
-        if (!io_active_buf.empty())
+        if (!io_active_buf.empty()) {
+            auto wt0 = std::chrono::steady_clock::now();
             platform::console_write(io_active_buf.data(), io_active_buf.size());
+            auto wt1 = std::chrono::steady_clock::now();
+            double wms = std::chrono::duration<double, std::milli>(wt1 - wt0).count();
+            io_last_write_ms.store(wms, std::memory_order_relaxed);
+            io_had_recent_write.store(true, std::memory_order_relaxed);
+        }
         {
             std::lock_guard<std::mutex> lock(io_mtx);
             io_writing = false;

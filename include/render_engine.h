@@ -381,6 +381,7 @@ struct Texture {
     int atlas_tile_h = 0;
     bool mag_nearest = false;
     bool alpha_nearest = true;
+    bool is_linear_data = false; // Set for linear-encoded maps (e.g. tangent-space normal maps)
 
   private:
     // Share bounded parsing and sample validation between color and opacity maps.
@@ -479,6 +480,7 @@ struct Texture {
     [[nodiscard]] inline bool valid_linear_cache() const;
     inline void generate_mipmaps();
     inline float sample_alpha_lod(float u, float v, float lod) const;
+    inline void sample_rgb01_lod(float u, float v, float lod, float& out_r, float& out_g, float& out_b) const;
     inline void sample_linear_rgb_lod(float u, float v, float lod, float& out_r, float& out_g, float& out_b) const;
     inline void sample_linear_rgb_lod_dither(float u, float v, float lod, int px, int py, float& out_r, float& out_g, float& out_b) const;
     inline void sample_linear_rgb_lod_dither_fast(float u, float v, float lod, int px, int py, float& out_r, float& out_g, float& out_b) const;
@@ -1004,24 +1006,49 @@ inline void Texture::generate_mipmaps() {
                     lvl.alpha[(size_t)y * (size_t)nw + (size_t)x] = (uint8_t)std::clamp((int)(a_sum * 0.25f * 255.0f + 0.5f), 0, 255);
                 }
                 if (w_sum < 1e-4f) {
-                    r_sum = g_sum = b_sum = 0.0f;
-                    for (int k = 0; k < 4; ++k) {
-                        r_sum += s2l[(cs[k] >> 16) & 0xFF];
-                        g_sum += s2l[(cs[k] >> 8) & 0xFF];
-                        b_sum += s2l[cs[k] & 0xFF];
+                    if (is_linear_data) {
+                        for (int k = 0; k < 4; ++k) {
+                            r_sum += (float)((cs[k] >> 16) & 0xFF) * (1.0f / 255.0f);
+                            g_sum += (float)((cs[k] >> 8) & 0xFF) * (1.0f / 255.0f);
+                            b_sum += (float)(cs[k] & 0xFF) * (1.0f / 255.0f);
+                        }
+                    } else {
+                        r_sum = g_sum = b_sum = 0.0f;
+                        for (int k = 0; k < 4; ++k) {
+                            r_sum += s2l[(cs[k] >> 16) & 0xFF];
+                            g_sum += s2l[(cs[k] >> 8) & 0xFF];
+                            b_sum += s2l[cs[k] & 0xFF];
+                        }
                     }
                     w_sum = 4.0f;
                 }
                 const float inv_w = 1.0f / w_sum;
-                const float lr = r_sum * inv_w;
-                const float lg = g_sum * inv_w;
-                const float lb = b_sum * inv_w;
+                float lr = r_sum * inv_w;
+                float lg = g_sum * inv_w;
+                float lb = b_sum * inv_w;
                 const size_t dst_i = (size_t)y * (size_t)nw + (size_t)x;
-                lvl_lin[dst_i] = pack_lin_rgb111110(lr, lg, lb);
-                int ir = std::clamp((int)(PBRTables::linear_to_srgb_255(lr) + 0.5f), 0, 255);
-                int ig = std::clamp((int)(PBRTables::linear_to_srgb_255(lg) + 0.5f), 0, 255);
-                int ib = std::clamp((int)(PBRTables::linear_to_srgb_255(lb) + 0.5f), 0, 255);
-                lvl.pixels[dst_i] = (Color)((ir << 16) | (ig << 8) | ib);
+                if (is_linear_data) {
+                    // Re-normalize tangent-space normals after 2x2 averaging to avoid shortening bias
+                    float nx = lr * 2.0f - 1.0f, ny = lg * 2.0f - 1.0f, nz = lb * 2.0f - 1.0f;
+                    float nl2 = nx * nx + ny * ny + nz * nz;
+                    if (nl2 > 1e-6f) {
+                        float inl = 1.0f / sqrtf(nl2);
+                        lr = nx * inl * 0.5f + 0.5f;
+                        lg = ny * inl * 0.5f + 0.5f;
+                        lb = nz * inl * 0.5f + 0.5f;
+                    }
+                    lvl_lin[dst_i] = pack_lin_rgb111110(lr, lg, lb);
+                    int ir = std::clamp((int)(lr * 255.0f + 0.5f), 0, 255);
+                    int ig = std::clamp((int)(lg * 255.0f + 0.5f), 0, 255);
+                    int ib = std::clamp((int)(lb * 255.0f + 0.5f), 0, 255);
+                    lvl.pixels[dst_i] = (Color)((ir << 16) | (ig << 8) | ib);
+                } else {
+                    lvl_lin[dst_i] = pack_lin_rgb111110(lr, lg, lb);
+                    int ir = std::clamp((int)(PBRTables::linear_to_srgb_255(lr) + 0.5f), 0, 255);
+                    int ig = std::clamp((int)(PBRTables::linear_to_srgb_255(lg) + 0.5f), 0, 255);
+                    int ib = std::clamp((int)(PBRTables::linear_to_srgb_255(lb) + 0.5f), 0, 255);
+                    lvl.pixels[dst_i] = (Color)((ir << 16) | (ig << 8) | ib);
+                }
             }
         }
         mips.push_back(std::move(lvl));
@@ -1049,9 +1076,10 @@ inline float Texture::sample_alpha_lod(float u, float v, float lod) const {
     int w = width, h = height;
     const uint8_t* data = alpha.data();
     if (mipmap_enabled && lod > 0.5f && !mips.empty()) {
+        const float eff_lod = alpha_nearest ? (lod * 0.5f) : lod;
         const int max_level = (int)std::min<size_t>(mips.size(), 31);
-        const int idx = (int)std::min(lod + 0.5f, (float)max_level) - 1;
-        if (has_texels(mips[idx].w, mips[idx].h, mips[idx].alpha.size())) {
+        const int idx = (int)std::min(eff_lod + 0.5f, (float)max_level) - 1;
+        if (idx >= 0 && has_texels(mips[idx].w, mips[idx].h, mips[idx].alpha.size())) {
             w = mips[idx].w;
             h = mips[idx].h;
             data = mips[idx].alpha.data();
@@ -1081,6 +1109,75 @@ inline float Texture::sample_alpha_lod(float u, float v, float lod) const {
     float top = a00 + (a10 - a00) * tx;
     float bot = a01 + (a11 - a01) * tx;
     return (top + (bot - top) * ty) * (1.0f / 255.0f);
+}
+
+inline void Texture::sample_rgb01_lod(float u, float v, float lod, float& out_r, float& out_g, float& out_b) const {
+    if (!mipmap_enabled || mips.empty() || empty()) {
+        sample_rgb01(u, v, out_r, out_g, out_b);
+        return;
+    }
+    if (!std::isfinite(u)) u = 0.0f;
+    if (!std::isfinite(v)) v = 0.0f;
+    if (!std::isfinite(lod)) lod = 0.0f;
+    if (repeat) { u -= floorf(u); v -= floorf(v); }
+    else { u = std::clamp(u, 0.0f, 1.0f); v = std::clamp(v, 0.0f, 1.0f); }
+    const int max_l = (int)std::min<size_t>(mips.size(), 31);
+    const float clamped = std::clamp(lod, 0.0f, (float)max_l);
+    const int l0 = (int)clamped;
+    const int l1 = std::min(l0 + 1, max_l);
+    const float frac = clamped - (float)l0;
+    constexpr float inv255 = 1.0f / 255.0f;
+    auto sample_lvl = [&](int level, float& r, float& g, float& b) {
+        int w = width, h = height;
+        const Color* pix = pixels.data();
+        if (level > 0) {
+            const auto& m = mips[(size_t)level - 1];
+            if (has_texels(m.w, m.h, m.pixels.size())) { w = m.w; h = m.h; pix = m.pixels.data(); }
+        }
+        if (!bilinear || (w == 1 && h == 1)) {
+            int ix = std::clamp((int)(u * (float)w), 0, w - 1);
+            int iy = std::clamp((int)(v * (float)h), 0, h - 1);
+            Color c = pix[(size_t)iy * (size_t)w + (size_t)ix];
+            r = (float)((c >> 16) & 0xFF) * inv255;
+            g = (float)((c >> 8) & 0xFF) * inv255;
+            b = (float)(c & 0xFF) * inv255;
+            return;
+        }
+        float fx = u * (float)w - 0.5f, fy = v * (float)h - 0.5f;
+        int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+        float tx = fx - (float)x0, ty = fy - (float)y0;
+        int x1 = x0 + 1, y1 = y0 + 1;
+        if (repeat) {
+            x0 = ((x0 % w) + w) % w; x1 = ((x1 % w) + w) % w;
+            y0 = ((y0 % h) + h) % h; y1 = ((y1 % h) + h) % h;
+        } else {
+            x0 = std::clamp(x0, 0, w - 1); x1 = std::clamp(x1, 0, w - 1);
+            y0 = std::clamp(y0, 0, h - 1); y1 = std::clamp(y1, 0, h - 1);
+        }
+        Color c00 = pix[(size_t)y0 * (size_t)w + (size_t)x0];
+        Color c10 = pix[(size_t)y0 * (size_t)w + (size_t)x1];
+        Color c01 = pix[(size_t)y1 * (size_t)w + (size_t)x0];
+        Color c11 = pix[(size_t)y1 * (size_t)w + (size_t)x1];
+        auto bilerp = [&](int shift) {
+            float p00 = (float)((c00 >> shift) & 0xFF), p10 = (float)((c10 >> shift) & 0xFF);
+            float p01 = (float)((c01 >> shift) & 0xFF), p11 = (float)((c11 >> shift) & 0xFF);
+            float top = p00 + (p10 - p00) * tx;
+            float bot = p01 + (p11 - p01) * tx;
+            return (top + (bot - top) * ty) * inv255;
+        };
+        r = bilerp(16); g = bilerp(8); b = bilerp(0);
+    };
+    float r0, g0, b0;
+    sample_lvl(l0, r0, g0, b0);
+    if (l1 != l0 && frac > 0.01f) {
+        float r1, g1, b1;
+        sample_lvl(l1, r1, g1, b1);
+        out_r = r0 + (r1 - r0) * frac;
+        out_g = g0 + (g1 - g0) * frac;
+        out_b = b0 + (b1 - b0) * frac;
+    } else {
+        out_r = r0; out_g = g0; out_b = b0;
+    }
 }
 
 inline void Texture::sample_linear_rgb_lod(float u, float v, float lod, float& out_r, float& out_g, float& out_b) const {
@@ -1184,110 +1281,11 @@ inline void Texture::sample_linear_rgb_lod(float u, float v, float lod, float& o
 }
 
 inline void Texture::sample_linear_rgb_lod_dither_fast(float u, float v, float lod, int px, int py, float& out_r, float& out_g, float& out_b) const {
-    if (!mipmap_enabled || mips.empty() || empty()) {
-        sample_linear_rgb(u, v, out_r, out_g, out_b);
-        return;
-    }
-    if (!std::isfinite(u)) u = 0.0f;
-    if (!std::isfinite(v)) v = 0.0f;
-    if (!std::isfinite(lod)) lod = 0.0f;
-    if (repeat) { u -= floorf(u); v -= floorf(v); }
-    else { u = std::clamp(u, 0.0f, 1.0f); v = std::clamp(v, 0.0f, 1.0f); }
-    const int max_l = (int)std::min<size_t>(mips.size(), 31);
-    const float clamped_lod = std::clamp(lod, 0.0f, (float)max_l);
-    const int l0 = (int)clamped_lod;
-    const float frac = clamped_lod - (float)l0;
-    static constexpr float DITHER2[4] = { 0.125f, 0.625f, 0.875f, 0.375f };
-    const int lvl = (l0 < max_l && frac > DITHER2[(px & 1) | ((py & 1) << 1)]) ? (l0 + 1) : l0;
-    const float sharpness = (mag_nearest && lvl == 0) ? (4.0f - 3.0f * std::clamp(clamped_lod, 0.0f, 1.0f)) : 1.0f;
-
-    const int w = (lvl == 0) ? width : mips[lvl - 1].w;
-    const int h = (lvl == 0) ? height : mips[lvl - 1].h;
-    if (lvl && !has_texels(w, h, mips[lvl - 1].pixels.size())) {
-        sample_linear_rgb(u, v, out_r, out_g, out_b);
-        return;
-    }
-    const bool has_lin = (lvl < MAX_LIN_MIPS && lvl < lin_mip_count && mip_w[lvl] == w && mip_h[lvl] == h &&
-                          mip_off[lvl] >= 0 && (size_t)mip_off[lvl] <= lin_flat.size() &&
-                          (size_t)w * (size_t)h <= lin_flat.size() - (size_t)mip_off[lvl]);
-    const float uf = u * (float)w;
-    const float vf = v * (float)h;
-    if (!bilinear) {
-        const int tx = std::clamp((int)uf, 0, w - 1);
-        const int ty = std::clamp((int)vf, 0, h - 1);
-        const size_t ti = (size_t)ty * (size_t)w + (size_t)tx;
-        if (has_lin) {
-            const uint32_t p = lin_flat[(size_t)mip_off[lvl] + ti];
-            out_r = (float)(p & 0x7FFu) * (1.0f / 2047.0f);
-            out_g = (float)((p >> 11) & 0x7FFu) * (1.0f / 2047.0f);
-            out_b = (float)(p >> 22) * (1.0f / 1023.0f);
-        } else {
-            const auto& s2l = PBRTables::get().srgb_to_lin;
-            const Color* pix = (lvl == 0) ? pixels.data() : mips[lvl - 1].pixels.data();
-            Color c = pix[ti];
-            out_r = s2l[(c >> 16) & 0xFF]; out_g = s2l[(c >> 8) & 0xFF]; out_b = s2l[c & 0xFF];
-        }
-        return;
-    }
-    const float fx = uf - 0.5f;
-    const float fy = vf - 0.5f;
-    int x0 = (int)fx - (fx < (float)(int)fx);
-    int y0 = (int)fy - (fy < (float)(int)fy);
-    float tx = fx - (float)x0, ty = fy - (float)y0;
-    if (sharpness > 1.001f) {
-        tx = std::clamp((tx - 0.5f) * sharpness + 0.5f, 0.0f, 1.0f);
-        ty = std::clamp((ty - 0.5f) * sharpness + 0.5f, 0.0f, 1.0f);
-    }
-    int x1 = x0 + 1, y1 = y0 + 1;
-    if (atlas_tile_w > 0 && atlas_tile_h > 0) {
-        const int tw = std::max(1, (lvl < 31) ? (atlas_tile_w >> lvl) : 1);
-        const int th = std::max(1, (lvl < 31) ? (atlas_tile_h >> lvl) : 1);
-        const int px_c = std::clamp((int)uf, 0, w - 1);
-        const int py_c = std::clamp((int)vf, 0, h - 1);
-        const int tmin_x = ((tw & (tw - 1)) == 0) ? (px_c & ~(tw - 1)) : ((px_c / tw) * tw);
-        const int tmax_x = std::min(tmin_x + tw - 1, w - 1);
-        const int tmin_y = ((th & (th - 1)) == 0) ? (py_c & ~(th - 1)) : ((py_c / th) * th);
-        const int tmax_y = std::min(tmin_y + th - 1, h - 1);
-        x0 = std::clamp(x0, tmin_x, tmax_x);
-        x1 = std::clamp(x1, tmin_x, tmax_x);
-        y0 = std::clamp(y0, tmin_y, tmax_y);
-        y1 = std::clamp(y1, tmin_y, tmax_y);
-    } else if (repeat) {
-        if ((w & (w - 1)) == 0) { x0 &= (w - 1); x1 &= (w - 1); }
-        else { x0 = ((x0 % w) + w) % w; x1 = ((x1 % w) + w) % w; }
-        if ((h & (h - 1)) == 0) { y0 &= (h - 1); y1 &= (h - 1); }
-        else { y0 = ((y0 % h) + h) % h; y1 = ((y1 % h) + h) % h; }
-    } else {
-        x0 = std::clamp(x0, 0, w - 1); x1 = std::clamp(x1, 0, w - 1);
-        y0 = std::clamp(y0, 0, h - 1); y1 = std::clamp(y1, 0, h - 1);
-    }
-    if (has_lin) {
-        const uint32_t* base = lin_flat.data() + (size_t)mip_off[lvl];
-        const uint32_t* row0 = base + (size_t)y0 * (size_t)w;
-        const uint32_t* row1 = base + (size_t)y1 * (size_t)w;
-        const uint32_t p00 = row0[x0], p10 = row0[x1], p01 = row1[x0], p11 = row1[x1];
-        const float otx = 1.0f - tx, oty = 1.0f - ty;
-        const float w00 = otx * oty, w10 = tx * oty, w01 = otx * ty, w11 = tx * ty;
-        out_r = (w00 * (float)(p00 & 0x7FFu) + w10 * (float)(p10 & 0x7FFu)
-               + w01 * (float)(p01 & 0x7FFu) + w11 * (float)(p11 & 0x7FFu)) * (1.0f / 2047.0f);
-        out_g = (w00 * (float)((p00 >> 11) & 0x7FFu) + w10 * (float)((p10 >> 11) & 0x7FFu)
-               + w01 * (float)((p01 >> 11) & 0x7FFu) + w11 * (float)((p11 >> 11) & 0x7FFu)) * (1.0f / 2047.0f);
-        out_b = (w00 * (float)(p00 >> 22) + w10 * (float)(p10 >> 22)
-               + w01 * (float)(p01 >> 22) + w11 * (float)(p11 >> 22)) * (1.0f / 1023.0f);
-        return;
-    }
-    const auto& s2l = PBRTables::get().srgb_to_lin;
-    const Color* pix = (lvl == 0) ? pixels.data() : mips[lvl - 1].pixels.data();
-    const Color* row0 = pix + (size_t)y0 * (size_t)w;
-    const Color* row1 = pix + (size_t)y1 * (size_t)w;
-    const Color c00 = row0[x0], c10 = row0[x1];
-    const Color c01 = row1[x0], c11 = row1[x1];
-    const float otx = 1.0f - tx, oty = 1.0f - ty;
-    const float w00 = otx * oty, w10 = tx * oty, w01 = otx * ty, w11 = tx * ty;
-    out_r = w00 * s2l[(c00 >> 16) & 0xFF] + w10 * s2l[(c10 >> 16) & 0xFF] + w01 * s2l[(c01 >> 16) & 0xFF] + w11 * s2l[(c11 >> 16) & 0xFF];
-    out_g = w00 * s2l[(c00 >> 8) & 0xFF] + w10 * s2l[(c10 >> 8) & 0xFF] + w01 * s2l[(c01 >> 8) & 0xFF] + w11 * s2l[(c11 >> 8) & 0xFF];
-    out_b = w00 * s2l[c00 & 0xFF] + w10 * s2l[c10 & 0xFF] + w01 * s2l[c01 & 0xFF] + w11 * s2l[c11 & 0xFF];
+    (void)px; (void)py;
+    sample_linear_rgb_lod(u, v, lod, out_r, out_g, out_b);
+    return;
 }
+
 
 inline void Texture::sample_linear_rgb_lod_dither(float u, float v, float lod, int px, int py, float& out_r, float& out_g, float& out_b) const {
     sample_linear_rgb_lod_dither_fast(u, v, lod, px, py, out_r, out_g, out_b);
@@ -3588,6 +3586,7 @@ class Renderer {
     void set_ibl_environment(std::shared_ptr<EnvironmentIBL> env);
     void set_exposure(float exposure);
     void toggle_fps();
+    void set_hud_text(std::string text) { hud_text = std::move(text); }
     void set_target_fps(int fps);
     void set_thread_count(int total_threads);
     int get_thread_count() const { return num_threads + 1; }
@@ -3848,6 +3847,8 @@ class Renderer {
     bool io_running{ false };
     bool async_io_enabled{ true };
     bool skip_busy_frames{ false };
+    std::atomic<double> io_last_write_ms{ 0.0 };
+    std::atomic<bool> io_had_recent_write{ false };
     std::vector<Tile> tiles;
     int cached_tile_w = 0, cached_tile_h = 0;
     std::vector<std::pair<size_t, int>> tile_queue;
@@ -3868,6 +3869,7 @@ class Renderer {
     float ibl_intensity = 1.0f;
     float hdr_exposure = 1.0f;
     std::shared_ptr<EnvironmentIBL> ibl_env = nullptr;
+    std::string hud_text;
     bool profiling_enabled = false;
     FrameProfile last_profile{};
     int m_target_fps = 0;
@@ -4371,8 +4373,7 @@ inline uint8_t paeth_predictor(int a, int b, int c) {
     return (uint8_t)c;
 }
 
-inline bool png_unfilter(const uint8_t* src, size_t src_stride, int w, int h, int bpp, std::vector<uint8_t>& out) {
-    const size_t row_bytes = (size_t)w * (size_t)bpp;
+inline bool png_unfilter(const uint8_t* src, size_t src_stride, size_t row_bytes, int h, int bpp, std::vector<uint8_t>& out) {
     if (src_stride != row_bytes + 1) return false;
     out.assign((size_t)h * row_bytes, 0);
     for (int y = 0; y < h; ++y) {
@@ -4422,9 +4423,11 @@ inline std::shared_ptr<Texture> decode_png(const uint8_t* data, size_t size) {
             if (cdata[10] != 0 || cdata[11] != 0) return nullptr;
             interlace = cdata[12];
             if (width <= 0 || height <= 0 || width > 32768 || height > 32768) return nullptr;
-            if ((bit_depth != 8 && bit_depth != 16) || (interlace != 0 && interlace != 1)) return nullptr;
+            if ((bit_depth != 1 && bit_depth != 2 && bit_depth != 4 && bit_depth != 8 && bit_depth != 16) ||
+                (interlace != 0 && interlace != 1)) return nullptr;
             if (color_type != 0 && color_type != 2 && color_type != 3 && color_type != 4 && color_type != 6) return nullptr;
-            if (color_type == 3 && bit_depth != 8) return nullptr;
+            if (bit_depth < 8 && color_type != 0 && color_type != 3) return nullptr;
+            if (color_type == 3 && bit_depth == 16) return nullptr;
             has_ihdr = true;
         } else if (std::memcmp(ctype, "PLTE", 4) == 0) {
             plte.assign(cdata, cdata + clen);
@@ -4444,9 +4447,10 @@ inline std::shared_ptr<Texture> decode_png(const uint8_t* data, size_t size) {
     if (color_type == 2) channels = 3;
     else if (color_type == 4) channels = 2;
     else if (color_type == 6) channels = 4;
-    const int bpp = channels * (bit_depth / 8);
+    const int bpp = std::max(1, (channels * bit_depth + 7) / 8);
 
-    const size_t max_raw = (size_t)height * ((size_t)width * (size_t)bpp + 16) + 64;
+    const size_t full_row_bytes = ((size_t)width * (size_t)channels * (size_t)bit_depth + 7u) / 8u;
+    const size_t max_raw = (size_t)height * (full_row_bytes + 16u) + 64u;
     std::vector<uint8_t> raw;
     if (!inflate_zlib(idat.data(), idat.size(), raw, max_raw)) return nullptr;
 
@@ -4457,24 +4461,40 @@ inline std::shared_ptr<Texture> decode_png(const uint8_t* data, size_t size) {
     std::vector<uint8_t> alpha_buf((size_t)width * (size_t)height, 255);
     bool any_alpha = false;
 
-    auto emit_pixel = [&](int x, int y, const uint8_t* px) {
+    auto emit_sample = [&](int x, int y, const uint8_t* row_ptr, int px_idx) {
         uint8_t r = 0, g = 0, b = 0, a = 255;
-        const int step = bit_depth / 8;
-        if (color_type == 0) {
-            r = g = b = px[0];
-            if (trns.size() >= 2 && step == 1 && px[0] == trns[1]) a = 0;
-        } else if (color_type == 2) {
-            r = px[0]; g = px[step]; b = px[2 * step];
-            if (trns.size() >= 6 && step == 1 && r == trns[1] && g == trns[3] && b == trns[5]) a = 0;
-        } else if (color_type == 3) {
-            size_t pidx = (size_t)px[0] * 3;
-            if (pidx + 2 < plte.size()) { r = plte[pidx]; g = plte[pidx + 1]; b = plte[pidx + 2]; }
-            if (px[0] < trns.size()) a = trns[px[0]];
-        } else if (color_type == 4) {
-            r = g = b = px[0];
-            a = px[step];
-        } else if (color_type == 6) {
-            r = px[0]; g = px[step]; b = px[2 * step]; a = px[3 * step];
+        if (bit_depth < 8) {
+            const int bit_pos = px_idx * bit_depth;
+            const int shift = 8 - bit_depth - (bit_pos & 7);
+            const uint8_t mask = (uint8_t)((1u << bit_depth) - 1u);
+            const uint8_t val = (row_ptr[bit_pos >> 3] >> shift) & mask;
+            if (color_type == 0) {
+                r = g = b = (uint8_t)((int)val * 255 / (int)mask);
+                if (trns.size() >= 2 && val == trns[1]) a = 0;
+            } else {
+                size_t pidx = (size_t)val * 3;
+                if (pidx + 2 < plte.size()) { r = plte[pidx]; g = plte[pidx + 1]; b = plte[pidx + 2]; }
+                if (val < trns.size()) a = trns[val];
+            }
+        } else {
+            const int step = bit_depth / 8;
+            const uint8_t* px = row_ptr + (size_t)px_idx * (size_t)bpp;
+            if (color_type == 0) {
+                r = g = b = px[0];
+                if (trns.size() >= 2 && step == 1 && px[0] == trns[1]) a = 0;
+            } else if (color_type == 2) {
+                r = px[0]; g = px[step]; b = px[2 * step];
+                if (trns.size() >= 6 && step == 1 && r == trns[1] && g == trns[3] && b == trns[5]) a = 0;
+            } else if (color_type == 3) {
+                size_t pidx = (size_t)px[0] * 3;
+                if (pidx + 2 < plte.size()) { r = plte[pidx]; g = plte[pidx + 1]; b = plte[pidx + 2]; }
+                if (px[0] < trns.size()) a = trns[px[0]];
+            } else if (color_type == 4) {
+                r = g = b = px[0];
+                a = px[step];
+            } else if (color_type == 6) {
+                r = px[0]; g = px[step]; b = px[2 * step]; a = px[3 * step];
+            }
         }
         size_t idx = (size_t)y * (size_t)width + (size_t)x;
         tex->pixels[idx] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
@@ -4483,13 +4503,15 @@ inline std::shared_ptr<Texture> decode_png(const uint8_t* data, size_t size) {
     };
 
     if (interlace == 0) {
-        const size_t stride = (size_t)width * (size_t)bpp + 1;
+        const size_t stride = full_row_bytes + 1u;
         if (raw.size() < stride * (size_t)height) return nullptr;
         std::vector<uint8_t> unfilt;
-        if (!png_unfilter(raw.data(), stride, width, height, bpp, unfilt)) return nullptr;
-        for (int y = 0; y < height; ++y)
+        if (!png_unfilter(raw.data(), stride, full_row_bytes, height, bpp, unfilt)) return nullptr;
+        for (int y = 0; y < height; ++y) {
+            const uint8_t* rptr = unfilt.data() + (size_t)y * full_row_bytes;
             for (int x = 0; x < width; ++x)
-                emit_pixel(x, y, unfilt.data() + ((size_t)y * (size_t)width + (size_t)x) * (size_t)bpp);
+                emit_sample(x, y, rptr, x);
+        }
     } else {
         static constexpr int x0[7] = { 0, 4, 0, 2, 0, 1, 0 };
         static constexpr int y0[7] = { 0, 0, 4, 0, 2, 0, 1 };
@@ -4500,16 +4522,18 @@ inline std::shared_ptr<Texture> decode_png(const uint8_t* data, size_t size) {
             int pw = (width - x0[p] + xs[p] - 1) / xs[p];
             int ph = (height - y0[p] + ys[p] - 1) / ys[p];
             if (pw <= 0 || ph <= 0) continue;
-            size_t stride = (size_t)pw * (size_t)bpp + 1;
+            size_t prow_bytes = ((size_t)pw * (size_t)channels * (size_t)bit_depth + 7u) / 8u;
+            size_t stride = prow_bytes + 1u;
             size_t pass_bytes = stride * (size_t)ph;
             if (offset + pass_bytes > raw.size()) return nullptr;
             std::vector<uint8_t> unfilt;
-            if (!png_unfilter(raw.data() + offset, stride, pw, ph, bpp, unfilt)) return nullptr;
+            if (!png_unfilter(raw.data() + offset, stride, prow_bytes, ph, bpp, unfilt)) return nullptr;
             offset += pass_bytes;
-            for (int py = 0; py < ph; ++py)
+            for (int py = 0; py < ph; ++py) {
+                const uint8_t* rptr = unfilt.data() + (size_t)py * prow_bytes;
                 for (int px = 0; px < pw; ++px)
-                    emit_pixel(x0[p] + px * xs[p], y0[p] + py * ys[p],
-                               unfilt.data() + ((size_t)py * (size_t)pw + (size_t)px) * (size_t)bpp);
+                    emit_sample(x0[p] + px * xs[p], y0[p] + py * ys[p], rptr, px);
+            }
         }
     }
 
@@ -4738,6 +4762,7 @@ struct MtlEntry {
     Material mat = Material{ 0.4f, 0.8f, 0.3f };
     bool has_ka = false, has_kd = false, has_ks = false, has_ns = false;
     bool has_ke = false, has_pm = false, has_pr = false;
+    bool nearest_mag = false;
     std::string map_kd, map_bump, map_d, map_ke;
 };
 
@@ -4778,6 +4803,30 @@ obj_float(const char*& p, float& value) {
 static bool
 obj_float3(const char* p, float& x, float& y, float& z) {
     return obj_float(p, x) && obj_float(p, y) && obj_float(p, z);
+}
+
+static std::string
+mtl_map_path(const char* p) {
+    std::string s = trim_ws_and_comment(p);
+    // If MTL map line includes flags (e.g. -bm 1.0 tex.png), keep the trailing path token.
+    if (!s.empty() && s[0] == '-') {
+        auto sp = s.find_last_of(" \t");
+        if (sp != std::string::npos) s = s.substr(sp + 1);
+    }
+    for (char& ch : s) if (ch == '\\') ch = '/';
+    return s;
+}
+
+static bool
+kw_ieq(const char* kw, size_t kw_len, const char* target) {
+    size_t tlen = std::strlen(target);
+    if (kw_len != tlen) return false;
+    for (size_t i = 0; i < kw_len; ++i) {
+        char a = (kw[i] >= 'A' && kw[i] <= 'Z') ? (char)(kw[i] + 32) : kw[i];
+        char b = (target[i] >= 'A' && target[i] <= 'Z') ? (char)(target[i] + 32) : target[i];
+        if (a != b) return false;
+    }
+    return true;
 }
 
 // ── Parse a .mtl file ──────────────────────────────────────────
@@ -4860,15 +4909,17 @@ load_mtl(const char* path) {
                 cur.mat.pbr = true;
                 cur.has_pr = true;
             }
-        } else if (kw_len == 6 && strncmp(kw, "map_Kd", 6) == 0) {
-            cur.map_kd = trim_ws_and_comment(p);
-        } else if ((kw_len == 8 && strncmp(kw, "map_Bump", 8) == 0) ||
-                   (kw_len == 4 && strncmp(kw, "bump", 4) == 0)) {
-            cur.map_bump = trim_ws_and_comment(p);
-        } else if (kw_len == 5 && strncmp(kw, "map_d", 5) == 0) {
-            cur.map_d = trim_ws_and_comment(p);
-        } else if (kw_len == 6 && strncmp(kw, "map_Ke", 6) == 0) {
-            cur.map_ke = trim_ws_and_comment(p);
+        } else if (kw_ieq(kw, kw_len, "map_Kd")) {
+            cur.map_kd = mtl_map_path(p);
+        } else if (kw_ieq(kw, kw_len, "map_Bump") || kw_ieq(kw, kw_len, "bump")) {
+            cur.map_bump = mtl_map_path(p);
+        } else if (kw_ieq(kw, kw_len, "map_d")) {
+            cur.map_d = mtl_map_path(p);
+        } else if (kw_ieq(kw, kw_len, "map_Ke")) {
+            cur.map_ke = mtl_map_path(p);
+        } else if (kw_ieq(kw, kw_len, "interpolateMode")) {
+            std::string mode = trim_ws_and_comment(p);
+            if (mode.find("NEAREST") != std::string::npos) cur.nearest_mag = true;
         }
     }
     flush();
@@ -4986,6 +5037,35 @@ Mesh::LoadOBJ(const char* path, const std::vector<Vec3>& colors, const Material&
         tex_cache[rel] = t;
         return t;
     };
+    std::unordered_map<std::string, std::shared_ptr<Texture>> bump_cache;
+    auto load_cached_bump = [&](const std::string& rel) -> std::shared_ptr<Texture> {
+        if (rel.empty()) return nullptr;
+        auto it = bump_cache.find(rel);
+        if (it != bump_cache.end()) return it->second;
+        auto raw = load_cached_tex(rel);
+        if (!raw || raw->empty()) { bump_cache[rel] = nullptr; return nullptr; }
+        bool grayscale = true;
+        const size_t step = std::max<size_t>(1, raw->pixels.size() / 256);
+        for (size_t i = 0; i < raw->pixels.size(); i += step) {
+            Color c = raw->pixels[i];
+            if (((c >> 16) & 0xFF) != ((c >> 8) & 0xFF) || ((c >> 8) & 0xFF) != (c & 0xFF)) {
+                grayscale = false;
+                break;
+            }
+        }
+        if (grayscale) {
+            std::vector<float> h(raw->pixels.size());
+            for (size_t i = 0; i < raw->pixels.size(); ++i)
+                h[i] = (float)(raw->pixels[i] & 0xFF) / 255.0f;
+            auto nm = Texture::NormalMapFromHeight(h, raw->width, raw->height, 2.5f);
+            if (nm) nm->is_linear_data = true;
+            bump_cache[rel] = nm;
+            return nm;
+        }
+        raw->is_linear_data = true;
+        bump_cache[rel] = raw;
+        return raw;
+    };
     auto flush = [&]() {
         if (mesh.indices.empty()) return;
         mesh.colors.assign(mesh.indices.size(), cur_color);
@@ -5075,17 +5155,36 @@ Mesh::LoadOBJ(const char* path, const std::vector<Vec3>& colors, const Material&
                 }
                 if (entry->has_pm) { cur_mat.metallic = entry->mat.metallic; cur_mat.pbr = true; }
                 if (entry->has_pr) { cur_mat.roughness = entry->mat.roughness; cur_mat.pbr = true; }
-                cur_tex = load_cached_tex(entry->map_kd);
-                if (cur_tex && !entry->map_d.empty() && !cur_tex->has_alpha) {
-                    auto mask = load_cached_tex(entry->map_d);
-                    if (mask && mask->width == cur_tex->width && mask->height == cur_tex->height) {
-                        cur_tex->alpha.resize(cur_tex->pixels.size());
-                        for (size_t i = 0; i < cur_tex->pixels.size(); ++i)
-                            cur_tex->alpha[i] = (uint8_t)((mask->pixels[i] >> 16) & 0xFF);
-                        cur_tex->has_alpha = true;
+                const std::string kd_key = entry->map_kd + "|" + entry->map_d + "|" + (entry->nearest_mag ? "N" : "L");
+                auto cached = tex_cache.find(kd_key);
+                if (cached != tex_cache.end()) {
+                    cur_tex = cached->second;
+                } else {
+                    auto base_tex = load_cached_tex(entry->map_kd);
+                    if (base_tex) {
+                        if ((!entry->map_d.empty() && !base_tex->has_alpha) || entry->nearest_mag) {
+                            auto copy_tex = std::make_shared<Texture>(*base_tex);
+                            if (entry->nearest_mag) {
+                                copy_tex->mag_nearest = true;
+                                copy_tex->alpha_nearest = true;
+                            }
+                            if (!entry->map_d.empty() && !copy_tex->has_alpha) {
+                                auto mask = load_cached_tex(entry->map_d);
+                                if (mask && mask->width == copy_tex->width && mask->height == copy_tex->height) {
+                                    copy_tex->alpha.resize(copy_tex->pixels.size());
+                                    for (size_t i = 0; i < copy_tex->pixels.size(); ++i)
+                                        copy_tex->alpha[i] = (uint8_t)((mask->pixels[i] >> 16) & 0xFF);
+                                    copy_tex->has_alpha = true;
+                                }
+                            }
+                            cur_tex = copy_tex;
+                        } else {
+                            cur_tex = base_tex;
+                        }
                     }
+                    tex_cache[kd_key] = cur_tex;
                 }
-                cur_normal_map = load_cached_tex(entry->map_bump);
+                cur_normal_map = load_cached_bump(entry->map_bump);
                 cur_emissive_map = load_cached_tex(entry->map_ke);
             }
         } else if (kw_len == 1 && (kw[0] == 'o' || kw[0] == 'g')) {
@@ -5681,6 +5780,7 @@ Mesh::LoadGLTF(const char* path) {
                 }
                 if (const auto* nt = m.get("normalTexture")) {
                     mesh.normal_map = resolve_texture(nt);
+                    if (mesh.normal_map) mesh.normal_map->is_linear_data = true;
                     if (const auto* sc = nt->get("scale"))
                         mesh.material.normal_scale = (float)sc->as_num(1.0);
                 }
@@ -9803,7 +9903,7 @@ scan_draw_binned_pbr_soa_impl(Screen& s,
         if constexpr (DoNormalMap) {
             if (normal_tex) {
                 float mr_x, mr_y, mr_z;
-                normal_tex->sample_rgb01(u, v, mr_x, mr_y, mr_z);
+                normal_tex->sample_rgb01_lod(u, v, mip_lod, mr_x, mr_y, mr_z);
                 const float map_x = (mr_x * 2.0f - 1.0f) * norm_scale;
                 const float map_y = (mr_y * 2.0f - 1.0f) * norm_scale;
                 const float map_z = mr_z * 2.0f - 1.0f;
@@ -10033,7 +10133,7 @@ scan_draw_binned_pbr_soa_impl(Screen& s,
     const bool albedo_avx2_fast = Matte || (albedo_tex && batch.albedo_avx2_fast);
     // Even without valid UVs, the scalar path samples bound textures at (0,0).
     // Store that fallback for active lanes instead of reading uninitialized arrays.
-    const bool need_lod_arr = do_alpha || (albedo_tex && !albedo_avx2_fast);
+    const bool need_lod_arr = do_alpha || (albedo_tex && !albedo_avx2_fast) || (DoNormalMap && normal_tex && do_mip);
     const bool need_uv_arr = need_lod_arr || (DoNormalMap && normal_tex) || !const_mat ||
                              (em_str > 0.0f && em_tex);
     const int dw0_dx32 = (int)dw0_dx, dw1_dx32 = (int)dw1_dx, dw2_dx32 = (int)dw2_dx;
@@ -10182,7 +10282,7 @@ scan_draw_binned_pbr_soa_impl(Screen& s,
                                     while (m) {
                                         const int lane = std::countr_zero((unsigned)m);
                                         m &= m - 1;
-                                        normal_tex->sample_rgb01(uu[lane], vv[lane], mrx[lane], mry[lane], mrz[lane]);
+                                        normal_tex->sample_rgb01_lod(uu[lane], vv[lane], ll[lane], mrx[lane], mry[lane], mrz[lane]);
                                     }
                                     const __m256 v_two = _mm256_set1_ps(2.0f);
                                     const __m256 v_ns = _mm256_set1_ps(norm_scale);
@@ -10234,111 +10334,107 @@ scan_draw_binned_pbr_soa_impl(Screen& s,
                                         }
                                     }
                                     const bool use_mips = (do_mip && albedo_tex->lin_mip_count > 1);
-                                    __m256i v_w, v_h, v_off, v_lvl = _mm256_setzero_si256();
-                                    __m256 v_clamped_lod = v8_zero;
-                                    if (use_mips) {
-                                        const int max_l = albedo_tex->lin_mip_count - 1;
-                                        v_clamped_lod = _mm256_min_ps(_mm256_max_ps(v_lod, v8_zero), _mm256_set1_ps((float)max_l));
-                                        const __m256i v_l0 = _mm256_cvttps_epi32(v_clamped_lod);
-                                        const __m256 v_frac = _mm256_sub_ps(v_clamped_lod, _mm256_cvtepi32_ps(v_l0));
-                                        const float dt0 = MIP_DITHER2[(x & 1) | dy_bit];
-                                        const float dt1 = MIP_DITHER2[((x + 1) & 1) | dy_bit];
-                                        const __m256 v_dt = _mm256_set_ps(dt1, dt0, dt1, dt0, dt1, dt0, dt1, dt0);
-                                        const __m256i v_inc = _mm256_and_si256(
-                                            _mm256_cmpgt_epi32(_mm256_set1_epi32(max_l), v_l0),
-                                            _mm256_castps_si256(_mm256_cmp_ps(v_frac, v_dt, _CMP_GT_OQ)));
-                                        v_lvl = _mm256_sub_epi32(v_l0, v_inc);
-                                        v_w = _mm256_i32gather_epi32(albedo_tex->mip_w, v_lvl, 4);
-                                        v_h = _mm256_i32gather_epi32(albedo_tex->mip_h, v_lvl, 4);
-                                        v_off = _mm256_i32gather_epi32(albedo_tex->mip_off, v_lvl, 4);
-                                    } else {
-                                        v_w = _mm256_set1_epi32(albedo_tex->width);
-                                        v_h = _mm256_set1_epi32(albedo_tex->height);
-                                        v_off = _mm256_setzero_si256();
-                                    }
-                                    const __m256 v_uf = _mm256_mul_ps(v_tu, _mm256_cvtepi32_ps(v_w));
-                                    const __m256 v_vf = _mm256_mul_ps(v_tv, _mm256_cvtepi32_ps(v_h));
-                                    const __m256 v_fx = _mm256_sub_ps(v_uf, _mm256_set1_ps(0.5f));
-                                    const __m256 v_fy = _mm256_sub_ps(v_vf, _mm256_set1_ps(0.5f));
-                                    const __m256 v_flx = _mm256_floor_ps(v_fx);
-                                    const __m256 v_fly = _mm256_floor_ps(v_fy);
-                                    __m256i v_x0 = _mm256_cvttps_epi32(v_flx);
-                                    __m256i v_y0 = _mm256_cvttps_epi32(v_fly);
-                                    __m256 v_tx = _mm256_sub_ps(v_fx, v_flx);
-                                    __m256 v_ty = _mm256_sub_ps(v_fy, v_fly);
-                                    if (albedo_tex->mag_nearest && use_mips) {
-                                        const __m256 v_is_l0 = _mm256_castsi256_ps(_mm256_cmpeq_epi32(v_lvl, _mm256_setzero_si256()));
-                                        const __m256 v_sh0 = _mm256_sub_ps(_mm256_set1_ps(4.0f),
-                                                                           _mm256_mul_ps(_mm256_set1_ps(3.0f), _mm256_min_ps(v_clamped_lod, v8_one)));
-                                        const __m256 v_sh = _mm256_blendv_ps(v8_one, v_sh0, v_is_l0);
-                                        const __m256 v_half = _mm256_set1_ps(0.5f);
-                                        v_tx = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(v_tx, v_half), v_sh), v_half), v8_zero), v8_one);
-                                        v_ty = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(v_ty, v_half), v_sh), v_half), v8_zero), v8_one);
-                                    }
+                                    const int max_l = use_mips ? (albedo_tex->lin_mip_count - 1) : 0;
+                                    const __m256 v_clamped_lod = use_mips ? _mm256_min_ps(_mm256_max_ps(v_lod, v8_zero), _mm256_set1_ps((float)max_l)) : v8_zero;
+                                    const __m256i v_l0 = use_mips ? _mm256_cvttps_epi32(v_clamped_lod) : _mm256_setzero_si256();
+                                    const __m256 v_frac = use_mips ? _mm256_sub_ps(v_clamped_lod, _mm256_cvtepi32_ps(v_l0)) : v8_zero;
+                                    const __m256i v_l1 = use_mips ? _mm256_min_epi32(_mm256_add_epi32(v_l0, _mm256_set1_epi32(1)), _mm256_set1_epi32(max_l)) : _mm256_setzero_si256();
+                                    const int32_t* flat = reinterpret_cast<const int32_t*>(albedo_tex->lin_flat.data());
                                     const __m256i v_one_i = _mm256_set1_epi32(1);
                                     const __m256i v_zero_i = _mm256_setzero_si256();
-                                    const __m256i v_wm1 = _mm256_sub_epi32(v_w, v_one_i);
-                                    const __m256i v_hm1 = _mm256_sub_epi32(v_h, v_one_i);
-                                    __m256i v_x1 = _mm256_add_epi32(v_x0, v_one_i);
-                                    __m256i v_y1 = _mm256_add_epi32(v_y0, v_one_i);
-                                    if (albedo_tex->atlas_tile_w > 0 && albedo_tex->atlas_tile_h > 0) {
-                                        const __m256i v_pxc = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvttps_epi32(v_uf), v_zero_i), v_wm1);
-                                        const __m256i v_pyc = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvttps_epi32(v_vf), v_zero_i), v_hm1);
-                                        const __m256i v_tw_mask = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_tw_mask, v_lvl, 4) : _mm256_set1_epi32(albedo_tex->mip_tw_mask[0]);
-                                        const __m256i v_tw_m1 = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_tw_m1, v_lvl, 4) : _mm256_set1_epi32(albedo_tex->mip_tw_m1[0]);
-                                        const __m256i v_th_mask = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_th_mask, v_lvl, 4) : _mm256_set1_epi32(albedo_tex->mip_th_mask[0]);
-                                        const __m256i v_th_m1 = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_th_m1, v_lvl, 4) : _mm256_set1_epi32(albedo_tex->mip_th_m1[0]);
-                                        const __m256i v_tmin_x = _mm256_and_si256(v_pxc, v_tw_mask);
-                                        const __m256i v_tmax_x = _mm256_min_epi32(_mm256_add_epi32(v_tmin_x, v_tw_m1), v_wm1);
-                                        const __m256i v_tmin_y = _mm256_and_si256(v_pyc, v_th_mask);
-                                        const __m256i v_tmax_y = _mm256_min_epi32(_mm256_add_epi32(v_tmin_y, v_th_m1), v_hm1);
-                                        v_x0 = _mm256_min_epi32(_mm256_max_epi32(v_x0, v_tmin_x), v_tmax_x);
-                                        v_x1 = _mm256_min_epi32(_mm256_max_epi32(v_x1, v_tmin_x), v_tmax_x);
-                                        v_y0 = _mm256_min_epi32(_mm256_max_epi32(v_y0, v_tmin_y), v_tmax_y);
-                                        v_y1 = _mm256_min_epi32(_mm256_max_epi32(v_y1, v_tmin_y), v_tmax_y);
-                                    } else if (albedo_tex->repeat) {
-                                        v_x0 = _mm256_and_si256(v_x0, v_wm1);
-                                        v_x1 = _mm256_and_si256(v_x1, v_wm1);
-                                        v_y0 = _mm256_and_si256(v_y0, v_hm1);
-                                        v_y1 = _mm256_and_si256(v_y1, v_hm1);
-                                    } else {
-                                        v_x0 = _mm256_min_epi32(_mm256_max_epi32(v_x0, v_zero_i), v_wm1);
-                                        v_x1 = _mm256_min_epi32(_mm256_max_epi32(v_x1, v_zero_i), v_wm1);
-                                        v_y0 = _mm256_min_epi32(_mm256_max_epi32(v_y0, v_zero_i), v_hm1);
-                                        v_y1 = _mm256_min_epi32(_mm256_max_epi32(v_y1, v_zero_i), v_hm1);
-                                    }
-                                    const int32_t* flat = reinterpret_cast<const int32_t*>(albedo_tex->lin_flat.data());
-                                    const __m256i v_r0 = _mm256_add_epi32(v_off, _mm256_mullo_epi32(v_y0, v_w));
-                                    const __m256i v_r1 = _mm256_add_epi32(v_off, _mm256_mullo_epi32(v_y1, v_w));
-                                    const __m256i p00 = _mm256_i32gather_epi32(flat, _mm256_add_epi32(v_r0, v_x0), 4);
-                                    const __m256i p10 = _mm256_i32gather_epi32(flat, _mm256_add_epi32(v_r0, v_x1), 4);
-                                    const __m256i p01 = _mm256_i32gather_epi32(flat, _mm256_add_epi32(v_r1, v_x0), 4);
-                                    const __m256i p11 = _mm256_i32gather_epi32(flat, _mm256_add_epi32(v_r1, v_x1), 4);
-                                    const __m256 v_otx = _mm256_sub_ps(v8_one, v_tx);
-                                    const __m256 v_oty = _mm256_sub_ps(v8_one, v_ty);
-                                    const __m256 w00 = _mm256_mul_ps(v_otx, v_oty);
-                                    const __m256 w10 = _mm256_mul_ps(v_tx, v_oty);
-                                    const __m256 w01 = _mm256_mul_ps(v_otx, v_ty);
-                                    const __m256 w11 = _mm256_mul_ps(v_tx, v_ty);
                                     const __m256i m11 = _mm256_set1_epi32(0x7FF);
-                                    auto bilerp_q = [&](__m256i c00, __m256i c10, __m256i c01, __m256i c11, __m256 sc) {
-                                        __m256 s = _mm256_mul_ps(w00, _mm256_cvtepi32_ps(c00));
-                                        s = _mm256_add_ps(s, _mm256_mul_ps(w10, _mm256_cvtepi32_ps(c10)));
-                                        s = _mm256_add_ps(s, _mm256_mul_ps(w01, _mm256_cvtepi32_ps(c01)));
-                                        s = _mm256_add_ps(s, _mm256_mul_ps(w11, _mm256_cvtepi32_ps(c11)));
-                                        return _mm256_mul_ps(s, sc);
+                                    const __m256 v_half = _mm256_set1_ps(0.5f);
+                                    auto sample_avx2_lvl = [&](__m256i v_lvl, bool allow_sharp, __m256& out_r, __m256& out_g, __m256& out_b) {
+                                        const __m256i v_w = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_w, v_lvl, 4) : _mm256_set1_epi32(albedo_tex->width);
+                                        const __m256i v_h = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_h, v_lvl, 4) : _mm256_set1_epi32(albedo_tex->height);
+                                        const __m256i v_off = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_off, v_lvl, 4) : _mm256_setzero_si256();
+                                        const __m256 v_uf = _mm256_mul_ps(v_tu, _mm256_cvtepi32_ps(v_w));
+                                        const __m256 v_vf = _mm256_mul_ps(v_tv, _mm256_cvtepi32_ps(v_h));
+                                        const __m256 v_fx = _mm256_sub_ps(v_uf, v_half);
+                                        const __m256 v_fy = _mm256_sub_ps(v_vf, v_half);
+                                        const __m256 v_flx = _mm256_floor_ps(v_fx);
+                                        const __m256 v_fly = _mm256_floor_ps(v_fy);
+                                        __m256i v_x0 = _mm256_cvttps_epi32(v_flx);
+                                        __m256i v_y0 = _mm256_cvttps_epi32(v_fly);
+                                        __m256 v_tx = _mm256_sub_ps(v_fx, v_flx);
+                                        __m256 v_ty = _mm256_sub_ps(v_fy, v_fly);
+                                        if (allow_sharp && albedo_tex->mag_nearest && use_mips) {
+                                            const __m256 v_is_l0 = _mm256_castsi256_ps(_mm256_cmpeq_epi32(v_lvl, v_zero_i));
+                                            const __m256 v_sh0 = _mm256_sub_ps(_mm256_set1_ps(4.0f),
+                                                                               _mm256_mul_ps(_mm256_set1_ps(3.0f), _mm256_min_ps(v_clamped_lod, v8_one)));
+                                            const __m256 v_sh = _mm256_blendv_ps(v8_one, v_sh0, v_is_l0);
+                                            v_tx = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(v_tx, v_half), v_sh), v_half), v8_zero), v8_one);
+                                            v_ty = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(v_ty, v_half), v_sh), v_half), v8_zero), v8_one);
+                                        }
+                                        const __m256i v_wm1 = _mm256_sub_epi32(v_w, v_one_i);
+                                        const __m256i v_hm1 = _mm256_sub_epi32(v_h, v_one_i);
+                                        __m256i v_x1 = _mm256_add_epi32(v_x0, v_one_i);
+                                        __m256i v_y1 = _mm256_add_epi32(v_y0, v_one_i);
+                                        if (albedo_tex->atlas_tile_w > 0 && albedo_tex->atlas_tile_h > 0) {
+                                            const __m256i v_pxc = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvttps_epi32(v_uf), v_zero_i), v_wm1);
+                                            const __m256i v_pyc = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvttps_epi32(v_vf), v_zero_i), v_hm1);
+                                            const __m256i v_tw_mask = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_tw_mask, v_lvl, 4) : _mm256_set1_epi32(albedo_tex->mip_tw_mask[0]);
+                                            const __m256i v_tw_m1 = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_tw_m1, v_lvl, 4) : _mm256_set1_epi32(albedo_tex->mip_tw_m1[0]);
+                                            const __m256i v_th_mask = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_th_mask, v_lvl, 4) : _mm256_set1_epi32(albedo_tex->mip_th_mask[0]);
+                                            const __m256i v_th_m1 = use_mips ? _mm256_i32gather_epi32(albedo_tex->mip_th_m1, v_lvl, 4) : _mm256_set1_epi32(albedo_tex->mip_th_m1[0]);
+                                            const __m256i v_tmin_x = _mm256_and_si256(v_pxc, v_tw_mask);
+                                            const __m256i v_tmax_x = _mm256_min_epi32(_mm256_add_epi32(v_tmin_x, v_tw_m1), v_wm1);
+                                            const __m256i v_tmin_y = _mm256_and_si256(v_pyc, v_th_mask);
+                                            const __m256i v_tmax_y = _mm256_min_epi32(_mm256_add_epi32(v_tmin_y, v_th_m1), v_hm1);
+                                            v_x0 = _mm256_min_epi32(_mm256_max_epi32(v_x0, v_tmin_x), v_tmax_x);
+                                            v_x1 = _mm256_min_epi32(_mm256_max_epi32(v_x1, v_tmin_x), v_tmax_x);
+                                            v_y0 = _mm256_min_epi32(_mm256_max_epi32(v_y0, v_tmin_y), v_tmax_y);
+                                            v_y1 = _mm256_min_epi32(_mm256_max_epi32(v_y1, v_tmin_y), v_tmax_y);
+                                        } else if (albedo_tex->repeat) {
+                                            v_x0 = _mm256_and_si256(v_x0, v_wm1);
+                                            v_x1 = _mm256_and_si256(v_x1, v_wm1);
+                                            v_y0 = _mm256_and_si256(v_y0, v_hm1);
+                                            v_y1 = _mm256_and_si256(v_y1, v_hm1);
+                                        } else {
+                                            v_x0 = _mm256_min_epi32(_mm256_max_epi32(v_x0, v_zero_i), v_wm1);
+                                            v_x1 = _mm256_min_epi32(_mm256_max_epi32(v_x1, v_zero_i), v_wm1);
+                                            v_y0 = _mm256_min_epi32(_mm256_max_epi32(v_y0, v_zero_i), v_hm1);
+                                            v_y1 = _mm256_min_epi32(_mm256_max_epi32(v_y1, v_zero_i), v_hm1);
+                                        }
+                                        const __m256i v_r0 = _mm256_add_epi32(v_off, _mm256_mullo_epi32(v_y0, v_w));
+                                        const __m256i v_r1 = _mm256_add_epi32(v_off, _mm256_mullo_epi32(v_y1, v_w));
+                                        const __m256i p00 = _mm256_i32gather_epi32(flat, _mm256_add_epi32(v_r0, v_x0), 4);
+                                        const __m256i p10 = _mm256_i32gather_epi32(flat, _mm256_add_epi32(v_r0, v_x1), 4);
+                                        const __m256i p01 = _mm256_i32gather_epi32(flat, _mm256_add_epi32(v_r1, v_x0), 4);
+                                        const __m256i p11 = _mm256_i32gather_epi32(flat, _mm256_add_epi32(v_r1, v_x1), 4);
+                                        const __m256 v_otx = _mm256_sub_ps(v8_one, v_tx);
+                                        const __m256 v_oty = _mm256_sub_ps(v8_one, v_ty);
+                                        const __m256 w00 = _mm256_mul_ps(v_otx, v_oty);
+                                        const __m256 w10 = _mm256_mul_ps(v_tx, v_oty);
+                                        const __m256 w01 = _mm256_mul_ps(v_otx, v_ty);
+                                        const __m256 w11 = _mm256_mul_ps(v_tx, v_ty);
+                                        auto bilerp_q = [&](__m256i c00, __m256i c10, __m256i c01, __m256i c11, __m256 sc) {
+                                            __m256 s = _mm256_mul_ps(w00, _mm256_cvtepi32_ps(c00));
+                                            s = _mm256_add_ps(s, _mm256_mul_ps(w10, _mm256_cvtepi32_ps(c10)));
+                                            s = _mm256_add_ps(s, _mm256_mul_ps(w01, _mm256_cvtepi32_ps(c01)));
+                                            s = _mm256_add_ps(s, _mm256_mul_ps(w11, _mm256_cvtepi32_ps(c11)));
+                                            return _mm256_mul_ps(s, sc);
+                                        };
+                                        out_r = bilerp_q(_mm256_and_si256(p00, m11), _mm256_and_si256(p10, m11),
+                                                         _mm256_and_si256(p01, m11), _mm256_and_si256(p11, m11),
+                                                         _mm256_set1_ps(base_r * (1.0f / 2047.0f)));
+                                        out_g = bilerp_q(_mm256_and_si256(_mm256_srli_epi32(p00, 11), m11),
+                                                         _mm256_and_si256(_mm256_srli_epi32(p10, 11), m11),
+                                                         _mm256_and_si256(_mm256_srli_epi32(p01, 11), m11),
+                                                         _mm256_and_si256(_mm256_srli_epi32(p11, 11), m11),
+                                                         _mm256_set1_ps(base_g * (1.0f / 2047.0f)));
+                                        out_b = bilerp_q(_mm256_srli_epi32(p00, 22), _mm256_srli_epi32(p10, 22),
+                                                         _mm256_srli_epi32(p01, 22), _mm256_srli_epi32(p11, 22),
+                                                         _mm256_set1_ps(base_b * (1.0f / 1023.0f)));
                                     };
-                                    v_albr = bilerp_q(_mm256_and_si256(p00, m11), _mm256_and_si256(p10, m11),
-                                                      _mm256_and_si256(p01, m11), _mm256_and_si256(p11, m11),
-                                                      _mm256_set1_ps(base_r * (1.0f / 2047.0f)));
-                                    v_albg = bilerp_q(_mm256_and_si256(_mm256_srli_epi32(p00, 11), m11),
-                                                      _mm256_and_si256(_mm256_srli_epi32(p10, 11), m11),
-                                                      _mm256_and_si256(_mm256_srli_epi32(p01, 11), m11),
-                                                      _mm256_and_si256(_mm256_srli_epi32(p11, 11), m11),
-                                                      _mm256_set1_ps(base_g * (1.0f / 2047.0f)));
-                                    v_albb = bilerp_q(_mm256_srli_epi32(p00, 22), _mm256_srli_epi32(p10, 22),
-                                                      _mm256_srli_epi32(p01, 22), _mm256_srli_epi32(p11, 22),
-                                                      _mm256_set1_ps(base_b * (1.0f / 1023.0f)));
+                                    sample_avx2_lvl(v_l0, true, v_albr, v_albg, v_albb);
+                                    if (use_mips && _mm256_movemask_ps(_mm256_cmp_ps(v_frac, _mm256_set1_ps(0.01f), _CMP_GT_OQ))) {
+                                        __m256 r1, g1, b1;
+                                        sample_avx2_lvl(v_l1, false, r1, g1, b1);
+                                        v_albr = _mm256_add_ps(v_albr, _mm256_mul_ps(_mm256_sub_ps(r1, v_albr), v_frac));
+                                        v_albg = _mm256_add_ps(v_albg, _mm256_mul_ps(_mm256_sub_ps(g1, v_albg), v_frac));
+                                        v_albb = _mm256_add_ps(v_albb, _mm256_mul_ps(_mm256_sub_ps(b1, v_albb), v_frac));
+                                    }
                                 } else {
                                     alignas(32) float tr[8] = {}, tg[8] = {}, tb[8] = {};
                                     int m = pass_bits;
@@ -11337,9 +11433,15 @@ Renderer::update() {
             platform::sleep_ms((int)((target - elapsed) / 1000));
         m_last_frame = std::chrono::steady_clock::now();
     }
-    // FPS from total frame time (render + sleep + overhead)
+    // FPS from total frame time (render + sleep + overhead + terminal presentation time)
     double fm = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - frame_start).count();
+    if (output == Output::Console && async_io_enabled && io_running) {
+        if (last_profile.presentation_skipped || io_had_recent_write.exchange(false, std::memory_order_relaxed)) {
+            const double term_ms = io_last_write_ms.load(std::memory_order_relaxed);
+            if (term_ms > fm) fm = term_ms;
+        }
+    }
     screen.calculate_fps(fm);
 }
 
@@ -12406,34 +12508,55 @@ Renderer::prepare_frame(const Mat4& vm) {
 
 void
 Renderer::composite_layers() {
-    if (!screen.show_fps || screen.width <= 0 || screen.height <= 0 || screen.buffer.empty())
+    if ((!screen.show_fps && hud_text.empty()) || screen.width <= 0 || screen.height <= 0 || screen.buffer.empty())
         return;
-    const std::string& text = Screen::get_fps_display();
-    const int ox = (int)(0.01f * (float)screen.width);
-    const int oy = (int)(0.01f * (float)screen.height);
-    const int ch = std::max(5, (int)((float)screen.height * 0.025f));
-    const int fh = 5;
-    const float is = (float)fh / (float)ch;
-    const Color fg_col = pack_color(Vec3(200, 200, 200));
-    for (size_t ci = 0; ci < text.size(); ++ci) {
-        unsigned char c = (unsigned char)text[ci];
-        if (c < 32 || c > 126) c = '?';
-        const int cx = ox + (int)(ci * (size_t)ch);
-        for (int oy2 = 0; oy2 < ch; ++oy2) {
-            const int py = oy + oy2;
-            if (py < 0 || py >= screen.height) continue;
-            const int fj = std::clamp((int)((float)oy2 * is), 0, fh - 1);
-            const uint8_t row_bits = s_font3x5[(c - 32) * fh + fj];
-            if (row_bits == 0) continue;
-            Color* dst_row = screen.buffer.data() + (size_t)py * (size_t)screen.width;
-            for (int ox2 = 0; ox2 < ch; ++ox2) {
-                const int px = cx + ox2;
-                if (px < 0 || px >= screen.width) continue;
-                const int fi = std::clamp((int)((float)ox2 * is), 0, fh - 1);
-                if (row_bits & (0x80 >> fi))
-                    dst_row[px] = fg_col;
+    const bool tall_px = (screen.protocol == TerminalProtocol::Ansi || screen.protocol == TerminalProtocol::AnsiFull);
+    const int scale_y = std::max(1, (int)std::lround((float)screen.height * 0.025f / 5.0f));
+    const int scale_x = tall_px ? (scale_y * 2) : scale_y;
+    const int ox = std::max(2, (int)(0.01f * (float)screen.width));
+    const int oy = std::max(1, (int)(0.01f * (float)screen.height));
+    const int glyph_h = 5 * scale_y;
+    const int adv_x = 4 * scale_x; // 3px glyph + 1px gap, integer-scaled
+    const Color fg_col = pack_color(Vec3(238, 242, 248));
+    const Color sh_col = pack_color(Vec3(18, 22, 28));
+    auto draw_str = [&](const std::string& text, int start_y) {
+        const int sh_dx = std::max(1, scale_x / 2);
+        const int sh_dy = std::max(1, scale_y / 2);
+        auto blit_pass = [&](int off_x, int off_y, Color col_px) {
+            for (size_t ci = 0; ci < text.size(); ++ci) {
+                unsigned char c = (unsigned char)text[ci];
+                if (c < 32 || c > 126) c = '?';
+                const int cx = ox + (int)(ci * (size_t)adv_x) + off_x;
+                for (int r = 0; r < 5; ++r) {
+                    const uint8_t row_bits = s_font3x5[(c - 32) * 5 + r];
+                    if (row_bits == 0) continue;
+                    for (int col = 0; col < 3; ++col) {
+                        if (!(row_bits & (0x80 >> col))) continue;
+                        const int px0 = cx + col * scale_x;
+                        const int py0 = start_y + r * scale_y + off_y;
+                        for (int dy = 0; dy < scale_y; ++dy) {
+                            const int py = py0 + dy;
+                            if ((unsigned)py >= (unsigned)screen.height) continue;
+                            Color* row = screen.buffer.data() + (size_t)py * (size_t)screen.width;
+                            for (int dx = 0; dx < scale_x; ++dx) {
+                                const int px = px0 + dx;
+                                if ((unsigned)px < (unsigned)screen.width) row[px] = col_px;
+                            }
+                        }
+                    }
+                }
             }
-        }
+        };
+        blit_pass(sh_dx, sh_dy, sh_col);
+        blit_pass(0, 0, fg_col);
+    };
+    int next_y = oy;
+    if (screen.show_fps) {
+        draw_str(Screen::get_fps_display(), next_y);
+        next_y += glyph_h + std::max(2, scale_y * 2);
+    }
+    if (!hud_text.empty()) {
+        draw_str(hud_text, next_y);
     }
 }
 
@@ -12940,8 +13063,14 @@ Renderer::io_loop() {
             io_writing = true;
             io_done_cv.notify_all();
         }
-        if (!io_active_buf.empty())
+        if (!io_active_buf.empty()) {
+            auto wt0 = std::chrono::steady_clock::now();
             platform::console_write(io_active_buf.data(), io_active_buf.size());
+            auto wt1 = std::chrono::steady_clock::now();
+            double wms = std::chrono::duration<double, std::milli>(wt1 - wt0).count();
+            io_last_write_ms.store(wms, std::memory_order_relaxed);
+            io_had_recent_write.store(true, std::memory_order_relaxed);
+        }
         {
             std::lock_guard<std::mutex> lock(io_mtx);
             io_writing = false;

@@ -68,6 +68,7 @@ class Renderer {
     void set_ibl_environment(std::shared_ptr<EnvironmentIBL> env);
     void set_exposure(float exposure);
     void toggle_fps();
+    void set_hud_text(std::string text) { hud_text = std::move(text); }
     void set_target_fps(int fps);
     void set_thread_count(int total_threads);
     int get_thread_count() const { return num_threads + 1; }
@@ -328,6 +329,8 @@ class Renderer {
     bool io_running{ false };
     bool async_io_enabled{ true };
     bool skip_busy_frames{ false };
+    std::atomic<double> io_last_write_ms{ 0.0 };
+    std::atomic<bool> io_had_recent_write{ false };
     std::vector<Tile> tiles;
     int cached_tile_w = 0, cached_tile_h = 0;
     std::vector<std::pair<size_t, int>> tile_queue;
@@ -348,6 +351,7 @@ class Renderer {
     float ibl_intensity = 1.0f;
     float hdr_exposure = 1.0f;
     std::shared_ptr<EnvironmentIBL> ibl_env = nullptr;
+    std::string hud_text;
     bool profiling_enabled = false;
     FrameProfile last_profile{};
     int m_target_fps = 0;

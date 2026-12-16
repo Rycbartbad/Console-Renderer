@@ -254,24 +254,49 @@ inline void Texture::generate_mipmaps() {
                     lvl.alpha[(size_t)y * (size_t)nw + (size_t)x] = (uint8_t)std::clamp((int)(a_sum * 0.25f * 255.0f + 0.5f), 0, 255);
                 }
                 if (w_sum < 1e-4f) {
-                    r_sum = g_sum = b_sum = 0.0f;
-                    for (int k = 0; k < 4; ++k) {
-                        r_sum += s2l[(cs[k] >> 16) & 0xFF];
-                        g_sum += s2l[(cs[k] >> 8) & 0xFF];
-                        b_sum += s2l[cs[k] & 0xFF];
+                    if (is_linear_data) {
+                        for (int k = 0; k < 4; ++k) {
+                            r_sum += (float)((cs[k] >> 16) & 0xFF) * (1.0f / 255.0f);
+                            g_sum += (float)((cs[k] >> 8) & 0xFF) * (1.0f / 255.0f);
+                            b_sum += (float)(cs[k] & 0xFF) * (1.0f / 255.0f);
+                        }
+                    } else {
+                        r_sum = g_sum = b_sum = 0.0f;
+                        for (int k = 0; k < 4; ++k) {
+                            r_sum += s2l[(cs[k] >> 16) & 0xFF];
+                            g_sum += s2l[(cs[k] >> 8) & 0xFF];
+                            b_sum += s2l[cs[k] & 0xFF];
+                        }
                     }
                     w_sum = 4.0f;
                 }
                 const float inv_w = 1.0f / w_sum;
-                const float lr = r_sum * inv_w;
-                const float lg = g_sum * inv_w;
-                const float lb = b_sum * inv_w;
+                float lr = r_sum * inv_w;
+                float lg = g_sum * inv_w;
+                float lb = b_sum * inv_w;
                 const size_t dst_i = (size_t)y * (size_t)nw + (size_t)x;
-                lvl_lin[dst_i] = pack_lin_rgb111110(lr, lg, lb);
-                int ir = std::clamp((int)(PBRTables::linear_to_srgb_255(lr) + 0.5f), 0, 255);
-                int ig = std::clamp((int)(PBRTables::linear_to_srgb_255(lg) + 0.5f), 0, 255);
-                int ib = std::clamp((int)(PBRTables::linear_to_srgb_255(lb) + 0.5f), 0, 255);
-                lvl.pixels[dst_i] = (Color)((ir << 16) | (ig << 8) | ib);
+                if (is_linear_data) {
+                    // Re-normalize tangent-space normals after 2x2 averaging to avoid shortening bias
+                    float nx = lr * 2.0f - 1.0f, ny = lg * 2.0f - 1.0f, nz = lb * 2.0f - 1.0f;
+                    float nl2 = nx * nx + ny * ny + nz * nz;
+                    if (nl2 > 1e-6f) {
+                        float inl = 1.0f / sqrtf(nl2);
+                        lr = nx * inl * 0.5f + 0.5f;
+                        lg = ny * inl * 0.5f + 0.5f;
+                        lb = nz * inl * 0.5f + 0.5f;
+                    }
+                    lvl_lin[dst_i] = pack_lin_rgb111110(lr, lg, lb);
+                    int ir = std::clamp((int)(lr * 255.0f + 0.5f), 0, 255);
+                    int ig = std::clamp((int)(lg * 255.0f + 0.5f), 0, 255);
+                    int ib = std::clamp((int)(lb * 255.0f + 0.5f), 0, 255);
+                    lvl.pixels[dst_i] = (Color)((ir << 16) | (ig << 8) | ib);
+                } else {
+                    lvl_lin[dst_i] = pack_lin_rgb111110(lr, lg, lb);
+                    int ir = std::clamp((int)(PBRTables::linear_to_srgb_255(lr) + 0.5f), 0, 255);
+                    int ig = std::clamp((int)(PBRTables::linear_to_srgb_255(lg) + 0.5f), 0, 255);
+                    int ib = std::clamp((int)(PBRTables::linear_to_srgb_255(lb) + 0.5f), 0, 255);
+                    lvl.pixels[dst_i] = (Color)((ir << 16) | (ig << 8) | ib);
+                }
             }
         }
         mips.push_back(std::move(lvl));
@@ -299,9 +324,10 @@ inline float Texture::sample_alpha_lod(float u, float v, float lod) const {
     int w = width, h = height;
     const uint8_t* data = alpha.data();
     if (mipmap_enabled && lod > 0.5f && !mips.empty()) {
+        const float eff_lod = alpha_nearest ? (lod * 0.5f) : lod;
         const int max_level = (int)std::min<size_t>(mips.size(), 31);
-        const int idx = (int)std::min(lod + 0.5f, (float)max_level) - 1;
-        if (has_texels(mips[idx].w, mips[idx].h, mips[idx].alpha.size())) {
+        const int idx = (int)std::min(eff_lod + 0.5f, (float)max_level) - 1;
+        if (idx >= 0 && has_texels(mips[idx].w, mips[idx].h, mips[idx].alpha.size())) {
             w = mips[idx].w;
             h = mips[idx].h;
             data = mips[idx].alpha.data();
@@ -331,6 +357,75 @@ inline float Texture::sample_alpha_lod(float u, float v, float lod) const {
     float top = a00 + (a10 - a00) * tx;
     float bot = a01 + (a11 - a01) * tx;
     return (top + (bot - top) * ty) * (1.0f / 255.0f);
+}
+
+inline void Texture::sample_rgb01_lod(float u, float v, float lod, float& out_r, float& out_g, float& out_b) const {
+    if (!mipmap_enabled || mips.empty() || empty()) {
+        sample_rgb01(u, v, out_r, out_g, out_b);
+        return;
+    }
+    if (!std::isfinite(u)) u = 0.0f;
+    if (!std::isfinite(v)) v = 0.0f;
+    if (!std::isfinite(lod)) lod = 0.0f;
+    if (repeat) { u -= floorf(u); v -= floorf(v); }
+    else { u = std::clamp(u, 0.0f, 1.0f); v = std::clamp(v, 0.0f, 1.0f); }
+    const int max_l = (int)std::min<size_t>(mips.size(), 31);
+    const float clamped = std::clamp(lod, 0.0f, (float)max_l);
+    const int l0 = (int)clamped;
+    const int l1 = std::min(l0 + 1, max_l);
+    const float frac = clamped - (float)l0;
+    constexpr float inv255 = 1.0f / 255.0f;
+    auto sample_lvl = [&](int level, float& r, float& g, float& b) {
+        int w = width, h = height;
+        const Color* pix = pixels.data();
+        if (level > 0) {
+            const auto& m = mips[(size_t)level - 1];
+            if (has_texels(m.w, m.h, m.pixels.size())) { w = m.w; h = m.h; pix = m.pixels.data(); }
+        }
+        if (!bilinear || (w == 1 && h == 1)) {
+            int ix = std::clamp((int)(u * (float)w), 0, w - 1);
+            int iy = std::clamp((int)(v * (float)h), 0, h - 1);
+            Color c = pix[(size_t)iy * (size_t)w + (size_t)ix];
+            r = (float)((c >> 16) & 0xFF) * inv255;
+            g = (float)((c >> 8) & 0xFF) * inv255;
+            b = (float)(c & 0xFF) * inv255;
+            return;
+        }
+        float fx = u * (float)w - 0.5f, fy = v * (float)h - 0.5f;
+        int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+        float tx = fx - (float)x0, ty = fy - (float)y0;
+        int x1 = x0 + 1, y1 = y0 + 1;
+        if (repeat) {
+            x0 = ((x0 % w) + w) % w; x1 = ((x1 % w) + w) % w;
+            y0 = ((y0 % h) + h) % h; y1 = ((y1 % h) + h) % h;
+        } else {
+            x0 = std::clamp(x0, 0, w - 1); x1 = std::clamp(x1, 0, w - 1);
+            y0 = std::clamp(y0, 0, h - 1); y1 = std::clamp(y1, 0, h - 1);
+        }
+        Color c00 = pix[(size_t)y0 * (size_t)w + (size_t)x0];
+        Color c10 = pix[(size_t)y0 * (size_t)w + (size_t)x1];
+        Color c01 = pix[(size_t)y1 * (size_t)w + (size_t)x0];
+        Color c11 = pix[(size_t)y1 * (size_t)w + (size_t)x1];
+        auto bilerp = [&](int shift) {
+            float p00 = (float)((c00 >> shift) & 0xFF), p10 = (float)((c10 >> shift) & 0xFF);
+            float p01 = (float)((c01 >> shift) & 0xFF), p11 = (float)((c11 >> shift) & 0xFF);
+            float top = p00 + (p10 - p00) * tx;
+            float bot = p01 + (p11 - p01) * tx;
+            return (top + (bot - top) * ty) * inv255;
+        };
+        r = bilerp(16); g = bilerp(8); b = bilerp(0);
+    };
+    float r0, g0, b0;
+    sample_lvl(l0, r0, g0, b0);
+    if (l1 != l0 && frac > 0.01f) {
+        float r1, g1, b1;
+        sample_lvl(l1, r1, g1, b1);
+        out_r = r0 + (r1 - r0) * frac;
+        out_g = g0 + (g1 - g0) * frac;
+        out_b = b0 + (b1 - b0) * frac;
+    } else {
+        out_r = r0; out_g = g0; out_b = b0;
+    }
 }
 
 inline void Texture::sample_linear_rgb_lod(float u, float v, float lod, float& out_r, float& out_g, float& out_b) const {
@@ -434,110 +529,11 @@ inline void Texture::sample_linear_rgb_lod(float u, float v, float lod, float& o
 }
 
 inline void Texture::sample_linear_rgb_lod_dither_fast(float u, float v, float lod, int px, int py, float& out_r, float& out_g, float& out_b) const {
-    if (!mipmap_enabled || mips.empty() || empty()) {
-        sample_linear_rgb(u, v, out_r, out_g, out_b);
-        return;
-    }
-    if (!std::isfinite(u)) u = 0.0f;
-    if (!std::isfinite(v)) v = 0.0f;
-    if (!std::isfinite(lod)) lod = 0.0f;
-    if (repeat) { u -= floorf(u); v -= floorf(v); }
-    else { u = std::clamp(u, 0.0f, 1.0f); v = std::clamp(v, 0.0f, 1.0f); }
-    const int max_l = (int)std::min<size_t>(mips.size(), 31);
-    const float clamped_lod = std::clamp(lod, 0.0f, (float)max_l);
-    const int l0 = (int)clamped_lod;
-    const float frac = clamped_lod - (float)l0;
-    static constexpr float DITHER2[4] = { 0.125f, 0.625f, 0.875f, 0.375f };
-    const int lvl = (l0 < max_l && frac > DITHER2[(px & 1) | ((py & 1) << 1)]) ? (l0 + 1) : l0;
-    const float sharpness = (mag_nearest && lvl == 0) ? (4.0f - 3.0f * std::clamp(clamped_lod, 0.0f, 1.0f)) : 1.0f;
-
-    const int w = (lvl == 0) ? width : mips[lvl - 1].w;
-    const int h = (lvl == 0) ? height : mips[lvl - 1].h;
-    if (lvl && !has_texels(w, h, mips[lvl - 1].pixels.size())) {
-        sample_linear_rgb(u, v, out_r, out_g, out_b);
-        return;
-    }
-    const bool has_lin = (lvl < MAX_LIN_MIPS && lvl < lin_mip_count && mip_w[lvl] == w && mip_h[lvl] == h &&
-                          mip_off[lvl] >= 0 && (size_t)mip_off[lvl] <= lin_flat.size() &&
-                          (size_t)w * (size_t)h <= lin_flat.size() - (size_t)mip_off[lvl]);
-    const float uf = u * (float)w;
-    const float vf = v * (float)h;
-    if (!bilinear) {
-        const int tx = std::clamp((int)uf, 0, w - 1);
-        const int ty = std::clamp((int)vf, 0, h - 1);
-        const size_t ti = (size_t)ty * (size_t)w + (size_t)tx;
-        if (has_lin) {
-            const uint32_t p = lin_flat[(size_t)mip_off[lvl] + ti];
-            out_r = (float)(p & 0x7FFu) * (1.0f / 2047.0f);
-            out_g = (float)((p >> 11) & 0x7FFu) * (1.0f / 2047.0f);
-            out_b = (float)(p >> 22) * (1.0f / 1023.0f);
-        } else {
-            const auto& s2l = PBRTables::get().srgb_to_lin;
-            const Color* pix = (lvl == 0) ? pixels.data() : mips[lvl - 1].pixels.data();
-            Color c = pix[ti];
-            out_r = s2l[(c >> 16) & 0xFF]; out_g = s2l[(c >> 8) & 0xFF]; out_b = s2l[c & 0xFF];
-        }
-        return;
-    }
-    const float fx = uf - 0.5f;
-    const float fy = vf - 0.5f;
-    int x0 = (int)fx - (fx < (float)(int)fx);
-    int y0 = (int)fy - (fy < (float)(int)fy);
-    float tx = fx - (float)x0, ty = fy - (float)y0;
-    if (sharpness > 1.001f) {
-        tx = std::clamp((tx - 0.5f) * sharpness + 0.5f, 0.0f, 1.0f);
-        ty = std::clamp((ty - 0.5f) * sharpness + 0.5f, 0.0f, 1.0f);
-    }
-    int x1 = x0 + 1, y1 = y0 + 1;
-    if (atlas_tile_w > 0 && atlas_tile_h > 0) {
-        const int tw = std::max(1, (lvl < 31) ? (atlas_tile_w >> lvl) : 1);
-        const int th = std::max(1, (lvl < 31) ? (atlas_tile_h >> lvl) : 1);
-        const int px_c = std::clamp((int)uf, 0, w - 1);
-        const int py_c = std::clamp((int)vf, 0, h - 1);
-        const int tmin_x = ((tw & (tw - 1)) == 0) ? (px_c & ~(tw - 1)) : ((px_c / tw) * tw);
-        const int tmax_x = std::min(tmin_x + tw - 1, w - 1);
-        const int tmin_y = ((th & (th - 1)) == 0) ? (py_c & ~(th - 1)) : ((py_c / th) * th);
-        const int tmax_y = std::min(tmin_y + th - 1, h - 1);
-        x0 = std::clamp(x0, tmin_x, tmax_x);
-        x1 = std::clamp(x1, tmin_x, tmax_x);
-        y0 = std::clamp(y0, tmin_y, tmax_y);
-        y1 = std::clamp(y1, tmin_y, tmax_y);
-    } else if (repeat) {
-        if ((w & (w - 1)) == 0) { x0 &= (w - 1); x1 &= (w - 1); }
-        else { x0 = ((x0 % w) + w) % w; x1 = ((x1 % w) + w) % w; }
-        if ((h & (h - 1)) == 0) { y0 &= (h - 1); y1 &= (h - 1); }
-        else { y0 = ((y0 % h) + h) % h; y1 = ((y1 % h) + h) % h; }
-    } else {
-        x0 = std::clamp(x0, 0, w - 1); x1 = std::clamp(x1, 0, w - 1);
-        y0 = std::clamp(y0, 0, h - 1); y1 = std::clamp(y1, 0, h - 1);
-    }
-    if (has_lin) {
-        const uint32_t* base = lin_flat.data() + (size_t)mip_off[lvl];
-        const uint32_t* row0 = base + (size_t)y0 * (size_t)w;
-        const uint32_t* row1 = base + (size_t)y1 * (size_t)w;
-        const uint32_t p00 = row0[x0], p10 = row0[x1], p01 = row1[x0], p11 = row1[x1];
-        const float otx = 1.0f - tx, oty = 1.0f - ty;
-        const float w00 = otx * oty, w10 = tx * oty, w01 = otx * ty, w11 = tx * ty;
-        out_r = (w00 * (float)(p00 & 0x7FFu) + w10 * (float)(p10 & 0x7FFu)
-               + w01 * (float)(p01 & 0x7FFu) + w11 * (float)(p11 & 0x7FFu)) * (1.0f / 2047.0f);
-        out_g = (w00 * (float)((p00 >> 11) & 0x7FFu) + w10 * (float)((p10 >> 11) & 0x7FFu)
-               + w01 * (float)((p01 >> 11) & 0x7FFu) + w11 * (float)((p11 >> 11) & 0x7FFu)) * (1.0f / 2047.0f);
-        out_b = (w00 * (float)(p00 >> 22) + w10 * (float)(p10 >> 22)
-               + w01 * (float)(p01 >> 22) + w11 * (float)(p11 >> 22)) * (1.0f / 1023.0f);
-        return;
-    }
-    const auto& s2l = PBRTables::get().srgb_to_lin;
-    const Color* pix = (lvl == 0) ? pixels.data() : mips[lvl - 1].pixels.data();
-    const Color* row0 = pix + (size_t)y0 * (size_t)w;
-    const Color* row1 = pix + (size_t)y1 * (size_t)w;
-    const Color c00 = row0[x0], c10 = row0[x1];
-    const Color c01 = row1[x0], c11 = row1[x1];
-    const float otx = 1.0f - tx, oty = 1.0f - ty;
-    const float w00 = otx * oty, w10 = tx * oty, w01 = otx * ty, w11 = tx * ty;
-    out_r = w00 * s2l[(c00 >> 16) & 0xFF] + w10 * s2l[(c10 >> 16) & 0xFF] + w01 * s2l[(c01 >> 16) & 0xFF] + w11 * s2l[(c11 >> 16) & 0xFF];
-    out_g = w00 * s2l[(c00 >> 8) & 0xFF] + w10 * s2l[(c10 >> 8) & 0xFF] + w01 * s2l[(c01 >> 8) & 0xFF] + w11 * s2l[(c11 >> 8) & 0xFF];
-    out_b = w00 * s2l[c00 & 0xFF] + w10 * s2l[c10 & 0xFF] + w01 * s2l[c01 & 0xFF] + w11 * s2l[c11 & 0xFF];
+    (void)px; (void)py;
+    sample_linear_rgb_lod(u, v, lod, out_r, out_g, out_b);
+    return;
 }
+
 
 inline void Texture::sample_linear_rgb_lod_dither(float u, float v, float lod, int px, int py, float& out_r, float& out_g, float& out_b) const {
     sample_linear_rgb_lod_dither_fast(u, v, lod, px, py, out_r, out_g, out_b);

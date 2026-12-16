@@ -495,8 +495,7 @@ inline uint8_t paeth_predictor(int a, int b, int c) {
     return (uint8_t)c;
 }
 
-inline bool png_unfilter(const uint8_t* src, size_t src_stride, int w, int h, int bpp, std::vector<uint8_t>& out) {
-    const size_t row_bytes = (size_t)w * (size_t)bpp;
+inline bool png_unfilter(const uint8_t* src, size_t src_stride, size_t row_bytes, int h, int bpp, std::vector<uint8_t>& out) {
     if (src_stride != row_bytes + 1) return false;
     out.assign((size_t)h * row_bytes, 0);
     for (int y = 0; y < h; ++y) {
@@ -546,9 +545,11 @@ inline std::shared_ptr<Texture> decode_png(const uint8_t* data, size_t size) {
             if (cdata[10] != 0 || cdata[11] != 0) return nullptr;
             interlace = cdata[12];
             if (width <= 0 || height <= 0 || width > 32768 || height > 32768) return nullptr;
-            if ((bit_depth != 8 && bit_depth != 16) || (interlace != 0 && interlace != 1)) return nullptr;
+            if ((bit_depth != 1 && bit_depth != 2 && bit_depth != 4 && bit_depth != 8 && bit_depth != 16) ||
+                (interlace != 0 && interlace != 1)) return nullptr;
             if (color_type != 0 && color_type != 2 && color_type != 3 && color_type != 4 && color_type != 6) return nullptr;
-            if (color_type == 3 && bit_depth != 8) return nullptr;
+            if (bit_depth < 8 && color_type != 0 && color_type != 3) return nullptr;
+            if (color_type == 3 && bit_depth == 16) return nullptr;
             has_ihdr = true;
         } else if (std::memcmp(ctype, "PLTE", 4) == 0) {
             plte.assign(cdata, cdata + clen);
@@ -568,9 +569,10 @@ inline std::shared_ptr<Texture> decode_png(const uint8_t* data, size_t size) {
     if (color_type == 2) channels = 3;
     else if (color_type == 4) channels = 2;
     else if (color_type == 6) channels = 4;
-    const int bpp = channels * (bit_depth / 8);
+    const int bpp = std::max(1, (channels * bit_depth + 7) / 8);
 
-    const size_t max_raw = (size_t)height * ((size_t)width * (size_t)bpp + 16) + 64;
+    const size_t full_row_bytes = ((size_t)width * (size_t)channels * (size_t)bit_depth + 7u) / 8u;
+    const size_t max_raw = (size_t)height * (full_row_bytes + 16u) + 64u;
     std::vector<uint8_t> raw;
     if (!inflate_zlib(idat.data(), idat.size(), raw, max_raw)) return nullptr;
 
@@ -581,24 +583,40 @@ inline std::shared_ptr<Texture> decode_png(const uint8_t* data, size_t size) {
     std::vector<uint8_t> alpha_buf((size_t)width * (size_t)height, 255);
     bool any_alpha = false;
 
-    auto emit_pixel = [&](int x, int y, const uint8_t* px) {
+    auto emit_sample = [&](int x, int y, const uint8_t* row_ptr, int px_idx) {
         uint8_t r = 0, g = 0, b = 0, a = 255;
-        const int step = bit_depth / 8;
-        if (color_type == 0) {
-            r = g = b = px[0];
-            if (trns.size() >= 2 && step == 1 && px[0] == trns[1]) a = 0;
-        } else if (color_type == 2) {
-            r = px[0]; g = px[step]; b = px[2 * step];
-            if (trns.size() >= 6 && step == 1 && r == trns[1] && g == trns[3] && b == trns[5]) a = 0;
-        } else if (color_type == 3) {
-            size_t pidx = (size_t)px[0] * 3;
-            if (pidx + 2 < plte.size()) { r = plte[pidx]; g = plte[pidx + 1]; b = plte[pidx + 2]; }
-            if (px[0] < trns.size()) a = trns[px[0]];
-        } else if (color_type == 4) {
-            r = g = b = px[0];
-            a = px[step];
-        } else if (color_type == 6) {
-            r = px[0]; g = px[step]; b = px[2 * step]; a = px[3 * step];
+        if (bit_depth < 8) {
+            const int bit_pos = px_idx * bit_depth;
+            const int shift = 8 - bit_depth - (bit_pos & 7);
+            const uint8_t mask = (uint8_t)((1u << bit_depth) - 1u);
+            const uint8_t val = (row_ptr[bit_pos >> 3] >> shift) & mask;
+            if (color_type == 0) {
+                r = g = b = (uint8_t)((int)val * 255 / (int)mask);
+                if (trns.size() >= 2 && val == trns[1]) a = 0;
+            } else {
+                size_t pidx = (size_t)val * 3;
+                if (pidx + 2 < plte.size()) { r = plte[pidx]; g = plte[pidx + 1]; b = plte[pidx + 2]; }
+                if (val < trns.size()) a = trns[val];
+            }
+        } else {
+            const int step = bit_depth / 8;
+            const uint8_t* px = row_ptr + (size_t)px_idx * (size_t)bpp;
+            if (color_type == 0) {
+                r = g = b = px[0];
+                if (trns.size() >= 2 && step == 1 && px[0] == trns[1]) a = 0;
+            } else if (color_type == 2) {
+                r = px[0]; g = px[step]; b = px[2 * step];
+                if (trns.size() >= 6 && step == 1 && r == trns[1] && g == trns[3] && b == trns[5]) a = 0;
+            } else if (color_type == 3) {
+                size_t pidx = (size_t)px[0] * 3;
+                if (pidx + 2 < plte.size()) { r = plte[pidx]; g = plte[pidx + 1]; b = plte[pidx + 2]; }
+                if (px[0] < trns.size()) a = trns[px[0]];
+            } else if (color_type == 4) {
+                r = g = b = px[0];
+                a = px[step];
+            } else if (color_type == 6) {
+                r = px[0]; g = px[step]; b = px[2 * step]; a = px[3 * step];
+            }
         }
         size_t idx = (size_t)y * (size_t)width + (size_t)x;
         tex->pixels[idx] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
@@ -607,13 +625,15 @@ inline std::shared_ptr<Texture> decode_png(const uint8_t* data, size_t size) {
     };
 
     if (interlace == 0) {
-        const size_t stride = (size_t)width * (size_t)bpp + 1;
+        const size_t stride = full_row_bytes + 1u;
         if (raw.size() < stride * (size_t)height) return nullptr;
         std::vector<uint8_t> unfilt;
-        if (!png_unfilter(raw.data(), stride, width, height, bpp, unfilt)) return nullptr;
-        for (int y = 0; y < height; ++y)
+        if (!png_unfilter(raw.data(), stride, full_row_bytes, height, bpp, unfilt)) return nullptr;
+        for (int y = 0; y < height; ++y) {
+            const uint8_t* rptr = unfilt.data() + (size_t)y * full_row_bytes;
             for (int x = 0; x < width; ++x)
-                emit_pixel(x, y, unfilt.data() + ((size_t)y * (size_t)width + (size_t)x) * (size_t)bpp);
+                emit_sample(x, y, rptr, x);
+        }
     } else {
         static constexpr int x0[7] = { 0, 4, 0, 2, 0, 1, 0 };
         static constexpr int y0[7] = { 0, 0, 4, 0, 2, 0, 1 };
@@ -624,16 +644,18 @@ inline std::shared_ptr<Texture> decode_png(const uint8_t* data, size_t size) {
             int pw = (width - x0[p] + xs[p] - 1) / xs[p];
             int ph = (height - y0[p] + ys[p] - 1) / ys[p];
             if (pw <= 0 || ph <= 0) continue;
-            size_t stride = (size_t)pw * (size_t)bpp + 1;
+            size_t prow_bytes = ((size_t)pw * (size_t)channels * (size_t)bit_depth + 7u) / 8u;
+            size_t stride = prow_bytes + 1u;
             size_t pass_bytes = stride * (size_t)ph;
             if (offset + pass_bytes > raw.size()) return nullptr;
             std::vector<uint8_t> unfilt;
-            if (!png_unfilter(raw.data() + offset, stride, pw, ph, bpp, unfilt)) return nullptr;
+            if (!png_unfilter(raw.data() + offset, stride, prow_bytes, ph, bpp, unfilt)) return nullptr;
             offset += pass_bytes;
-            for (int py = 0; py < ph; ++py)
+            for (int py = 0; py < ph; ++py) {
+                const uint8_t* rptr = unfilt.data() + (size_t)py * prow_bytes;
                 for (int px = 0; px < pw; ++px)
-                    emit_pixel(x0[p] + px * xs[p], y0[p] + py * ys[p],
-                               unfilt.data() + ((size_t)py * (size_t)pw + (size_t)px) * (size_t)bpp);
+                    emit_sample(x0[p] + px * xs[p], y0[p] + py * ys[p], rptr, px);
+            }
         }
     }
 
@@ -862,6 +884,7 @@ struct MtlEntry {
     Material mat = Material{ 0.4f, 0.8f, 0.3f };
     bool has_ka = false, has_kd = false, has_ks = false, has_ns = false;
     bool has_ke = false, has_pm = false, has_pr = false;
+    bool nearest_mag = false;
     std::string map_kd, map_bump, map_d, map_ke;
 };
 
@@ -902,6 +925,30 @@ obj_float(const char*& p, float& value) {
 static bool
 obj_float3(const char* p, float& x, float& y, float& z) {
     return obj_float(p, x) && obj_float(p, y) && obj_float(p, z);
+}
+
+static std::string
+mtl_map_path(const char* p) {
+    std::string s = trim_ws_and_comment(p);
+    // If MTL map line includes flags (e.g. -bm 1.0 tex.png), keep the trailing path token.
+    if (!s.empty() && s[0] == '-') {
+        auto sp = s.find_last_of(" \t");
+        if (sp != std::string::npos) s = s.substr(sp + 1);
+    }
+    for (char& ch : s) if (ch == '\\') ch = '/';
+    return s;
+}
+
+static bool
+kw_ieq(const char* kw, size_t kw_len, const char* target) {
+    size_t tlen = std::strlen(target);
+    if (kw_len != tlen) return false;
+    for (size_t i = 0; i < kw_len; ++i) {
+        char a = (kw[i] >= 'A' && kw[i] <= 'Z') ? (char)(kw[i] + 32) : kw[i];
+        char b = (target[i] >= 'A' && target[i] <= 'Z') ? (char)(target[i] + 32) : target[i];
+        if (a != b) return false;
+    }
+    return true;
 }
 
 // ── Parse a .mtl file ──────────────────────────────────────────
@@ -984,15 +1031,17 @@ load_mtl(const char* path) {
                 cur.mat.pbr = true;
                 cur.has_pr = true;
             }
-        } else if (kw_len == 6 && strncmp(kw, "map_Kd", 6) == 0) {
-            cur.map_kd = trim_ws_and_comment(p);
-        } else if ((kw_len == 8 && strncmp(kw, "map_Bump", 8) == 0) ||
-                   (kw_len == 4 && strncmp(kw, "bump", 4) == 0)) {
-            cur.map_bump = trim_ws_and_comment(p);
-        } else if (kw_len == 5 && strncmp(kw, "map_d", 5) == 0) {
-            cur.map_d = trim_ws_and_comment(p);
-        } else if (kw_len == 6 && strncmp(kw, "map_Ke", 6) == 0) {
-            cur.map_ke = trim_ws_and_comment(p);
+        } else if (kw_ieq(kw, kw_len, "map_Kd")) {
+            cur.map_kd = mtl_map_path(p);
+        } else if (kw_ieq(kw, kw_len, "map_Bump") || kw_ieq(kw, kw_len, "bump")) {
+            cur.map_bump = mtl_map_path(p);
+        } else if (kw_ieq(kw, kw_len, "map_d")) {
+            cur.map_d = mtl_map_path(p);
+        } else if (kw_ieq(kw, kw_len, "map_Ke")) {
+            cur.map_ke = mtl_map_path(p);
+        } else if (kw_ieq(kw, kw_len, "interpolateMode")) {
+            std::string mode = trim_ws_and_comment(p);
+            if (mode.find("NEAREST") != std::string::npos) cur.nearest_mag = true;
         }
     }
     flush();
@@ -1110,6 +1159,35 @@ Mesh::LoadOBJ(const char* path, const std::vector<Vec3>& colors, const Material&
         tex_cache[rel] = t;
         return t;
     };
+    std::unordered_map<std::string, std::shared_ptr<Texture>> bump_cache;
+    auto load_cached_bump = [&](const std::string& rel) -> std::shared_ptr<Texture> {
+        if (rel.empty()) return nullptr;
+        auto it = bump_cache.find(rel);
+        if (it != bump_cache.end()) return it->second;
+        auto raw = load_cached_tex(rel);
+        if (!raw || raw->empty()) { bump_cache[rel] = nullptr; return nullptr; }
+        bool grayscale = true;
+        const size_t step = std::max<size_t>(1, raw->pixels.size() / 256);
+        for (size_t i = 0; i < raw->pixels.size(); i += step) {
+            Color c = raw->pixels[i];
+            if (((c >> 16) & 0xFF) != ((c >> 8) & 0xFF) || ((c >> 8) & 0xFF) != (c & 0xFF)) {
+                grayscale = false;
+                break;
+            }
+        }
+        if (grayscale) {
+            std::vector<float> h(raw->pixels.size());
+            for (size_t i = 0; i < raw->pixels.size(); ++i)
+                h[i] = (float)(raw->pixels[i] & 0xFF) / 255.0f;
+            auto nm = Texture::NormalMapFromHeight(h, raw->width, raw->height, 2.5f);
+            if (nm) nm->is_linear_data = true;
+            bump_cache[rel] = nm;
+            return nm;
+        }
+        raw->is_linear_data = true;
+        bump_cache[rel] = raw;
+        return raw;
+    };
     auto flush = [&]() {
         if (mesh.indices.empty()) return;
         mesh.colors.assign(mesh.indices.size(), cur_color);
@@ -1199,17 +1277,36 @@ Mesh::LoadOBJ(const char* path, const std::vector<Vec3>& colors, const Material&
                 }
                 if (entry->has_pm) { cur_mat.metallic = entry->mat.metallic; cur_mat.pbr = true; }
                 if (entry->has_pr) { cur_mat.roughness = entry->mat.roughness; cur_mat.pbr = true; }
-                cur_tex = load_cached_tex(entry->map_kd);
-                if (cur_tex && !entry->map_d.empty() && !cur_tex->has_alpha) {
-                    auto mask = load_cached_tex(entry->map_d);
-                    if (mask && mask->width == cur_tex->width && mask->height == cur_tex->height) {
-                        cur_tex->alpha.resize(cur_tex->pixels.size());
-                        for (size_t i = 0; i < cur_tex->pixels.size(); ++i)
-                            cur_tex->alpha[i] = (uint8_t)((mask->pixels[i] >> 16) & 0xFF);
-                        cur_tex->has_alpha = true;
+                const std::string kd_key = entry->map_kd + "|" + entry->map_d + "|" + (entry->nearest_mag ? "N" : "L");
+                auto cached = tex_cache.find(kd_key);
+                if (cached != tex_cache.end()) {
+                    cur_tex = cached->second;
+                } else {
+                    auto base_tex = load_cached_tex(entry->map_kd);
+                    if (base_tex) {
+                        if ((!entry->map_d.empty() && !base_tex->has_alpha) || entry->nearest_mag) {
+                            auto copy_tex = std::make_shared<Texture>(*base_tex);
+                            if (entry->nearest_mag) {
+                                copy_tex->mag_nearest = true;
+                                copy_tex->alpha_nearest = true;
+                            }
+                            if (!entry->map_d.empty() && !copy_tex->has_alpha) {
+                                auto mask = load_cached_tex(entry->map_d);
+                                if (mask && mask->width == copy_tex->width && mask->height == copy_tex->height) {
+                                    copy_tex->alpha.resize(copy_tex->pixels.size());
+                                    for (size_t i = 0; i < copy_tex->pixels.size(); ++i)
+                                        copy_tex->alpha[i] = (uint8_t)((mask->pixels[i] >> 16) & 0xFF);
+                                    copy_tex->has_alpha = true;
+                                }
+                            }
+                            cur_tex = copy_tex;
+                        } else {
+                            cur_tex = base_tex;
+                        }
                     }
+                    tex_cache[kd_key] = cur_tex;
                 }
-                cur_normal_map = load_cached_tex(entry->map_bump);
+                cur_normal_map = load_cached_bump(entry->map_bump);
                 cur_emissive_map = load_cached_tex(entry->map_ke);
             }
         } else if (kw_len == 1 && (kw[0] == 'o' || kw[0] == 'g')) {
@@ -1805,6 +1902,7 @@ Mesh::LoadGLTF(const char* path) {
                 }
                 if (const auto* nt = m.get("normalTexture")) {
                     mesh.normal_map = resolve_texture(nt);
+                    if (mesh.normal_map) mesh.normal_map->is_linear_data = true;
                     if (const auto* sc = nt->get("scale"))
                         mesh.material.normal_scale = (float)sc->as_num(1.0);
                 }
