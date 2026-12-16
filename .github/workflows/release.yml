@@ -1,0 +1,81 @@
+name: Release Single-Header Engine
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create and publish (e.g. v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check amalgamated single header
+        shell: bash
+        run: python3 scripts/amalgamate.py --check || python scripts/amalgamate.py --check
+
+      - name: Configure and build tests
+        shell: bash
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON && cmake --build build --config Release --parallel
+
+      - name: Run regression suite
+        shell: bash
+        run: ctest --test-dir build -C Release --output-on-failure
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare single-header release assets
+        run: |
+          python3 scripts/amalgamate.py --check
+          mkdir -p dist
+          cp include/render_engine.h dist/render_engine.h
+          (cd dist && sha256sum render_engine.h > render_engine.h.sha256)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+            EXTRA_ARGS=(--target "$TARGET_SHA")
+          else
+            TAG="$REF_NAME"
+            EXTRA_ARGS=()
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/render_engine.h dist/render_engine.h.sha256 --clobber
+          else
+            gh release create "$TAG" \
+              dist/render_engine.h \
+              dist/render_engine.h.sha256 \
+              "${EXTRA_ARGS[@]}" \
+              --title "$TAG" \
+              --generate-notes
+          fi
