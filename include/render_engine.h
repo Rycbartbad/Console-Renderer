@@ -626,6 +626,10 @@ struct Texture {
         return tex;
     }
 
+    // Unified image loader (PNG, BMP, TGA, PPM/PGM) from file or memory.
+    static std::shared_ptr<Texture> Load(const char* path);
+    static std::shared_ptr<Texture> LoadFromMemory(const uint8_t* data, size_t size);
+
     // Sample in linear RGB space (sRGB -> Linear via IEC 61966-2-1 LUT, bilinear in linear space)
     inline void sample_linear_rgb(float u, float v, float& out_r, float& out_g, float& out_b) const;
 
@@ -1836,6 +1840,7 @@ struct Mesh {
     static std::vector<Mesh> LoadOBJ(const char* path,
                                      const std::vector<Vec3>& colors = {Vec3(200, 200, 200)},
                                      const Material& material = Material{0.4f, 0.8f, 0.3f});
+    static std::vector<Mesh> LoadGLTF(const char* path);
 };
 
 inline Vec3
@@ -2183,7 +2188,7 @@ console_init() {
 }
 
 inline void
-console_get_size(int& width, int& height) {
+console_get_size(int& width, int& height, int scale_x = 2, int scale_y = 2) {
 #ifdef _WIN32
     HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
     CONSOLE_SCREEN_BUFFER_INFO c;
@@ -2191,15 +2196,97 @@ console_get_size(int& width, int& height) {
         const int cols = (int)(c.srWindow.Right - c.srWindow.Left + 1);
         const int rows = (int)(c.srWindow.Bottom - c.srWindow.Top + 1);
         if (cols > 0 && rows > 0) {
-            width = cols * 2;
-            height = rows * 2;
+            width = cols * scale_x;
+            height = rows * scale_y;
         }
     }
 #else
     winsize ws{};
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
-        width = ws.ws_col * 2;
-        height = ws.ws_row * 2;
+        width = ws.ws_col * scale_x;
+        height = ws.ws_row * scale_y;
+    }
+#endif
+}
+
+inline void
+console_get_pixel_size(int& width, int& height) {
+    static int cached_cols = 0, cached_rows = 0, cached_w = 0, cached_h = 0;
+#ifdef _WIN32
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    CONSOLE_SCREEN_BUFFER_INFO c;
+    if (GetConsoleScreenBufferInfo(h, &c)) {
+        const int cols = (int)(c.srWindow.Right - c.srWindow.Left + 1);
+        const int rows = (int)(c.srWindow.Bottom - c.srWindow.Top + 1);
+        if (cols > 0 && rows > 0) {
+            if (cols == cached_cols && rows == cached_rows && cached_w > 0 && cached_h > 0) {
+                width = cached_w;
+                height = cached_h;
+                return;
+            }
+            int qw = 0, qh = 0;
+            HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
+            DWORD out_mode = 0, in_mode = 0;
+            if (GetConsoleMode(h, &out_mode) && GetConsoleMode(hin, &in_mode)) {
+                SetConsoleMode(hin, (in_mode | ENABLE_VIRTUAL_TERMINAL_INPUT) & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT));
+                const char req[] = "\x1b[14t";
+                console_write(req, sizeof(req) - 1);
+                std::string resp;
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(40);
+                while (std::chrono::steady_clock::now() < deadline) {
+                    DWORD avail = 0;
+                    if (PeekNamedPipe(hin, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                        char buf[64];
+                        DWORD got = 0;
+                        if (ReadFile(hin, buf, std::min<DWORD>(avail, sizeof(buf)), &got, nullptr) && got > 0)
+                            resp.append(buf, got);
+                    } else if (_kbhit()) {
+                        resp.push_back((char)_getch());
+                    } else {
+                        Sleep(1);
+                    }
+                    auto p = resp.find("\x1b[4;");
+                    if (p != std::string::npos) {
+                        auto tpos = resp.find('t', p + 4);
+                        if (tpos != std::string::npos) {
+                            int rh = 0, rw = 0;
+                            if (std::sscanf(resp.c_str() + p + 4, "%d;%d", &rh, &rw) == 2 && rw > 0 && rh > 0) {
+                                qw = rw;
+                                qh = rh;
+                            }
+                            break;
+                        }
+                    }
+                }
+                SetConsoleMode(hin, in_mode);
+            }
+            if (qw > 0 && qh > 0) {
+                cached_cols = cols; cached_rows = rows;
+                cached_w = qw & ~1; cached_h = qh & ~1;
+            } else {
+                CONSOLE_FONT_INFO fi{};
+                COORD font = GetCurrentConsoleFont(h, FALSE, &fi) ? fi.dwFontSize : COORD{ 0, 0 };
+                int fw = (font.X > 2 && font.X <= 64) ? (int)font.X : 10;
+                int fh = (font.Y > 4 && font.Y <= 128) ? (int)font.Y : 20;
+                cached_cols = cols; cached_rows = rows;
+                cached_w = (cols * fw) & ~1;
+                cached_h = (rows * fh) & ~1;
+            }
+            width = cached_w;
+            height = cached_h;
+        }
+    }
+#else
+    winsize ws{};
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
+        if (ws.ws_xpixel > 0 && ws.ws_ypixel > 0) {
+            width = (int)ws.ws_xpixel & ~1;
+            height = (int)ws.ws_ypixel & ~1;
+        } else {
+            (void)cached_cols; (void)cached_rows; (void)cached_w; (void)cached_h;
+            width = (int)ws.ws_col * 10;
+            height = (int)ws.ws_row * 20;
+        }
     }
 #endif
 }
@@ -2456,6 +2543,278 @@ sleep_ms(int ms) {
 
 } // namespace platform
 
+// ============================================================
+//  Public Input & Event API
+// ============================================================
+enum class Key : int {
+    None = 0,
+    Backspace = 8,
+    Tab = 9,
+    Enter = 13,
+    Shift = 16,
+    Ctrl = 17,
+    Alt = 18,
+    Escape = 27,
+    Space = 32,
+    Left = 37,
+    Up = 38,
+    Right = 39,
+    Down = 40,
+    MouseLeft = 256,
+    MouseRight = 257,
+    MouseMiddle = 258,
+};
+
+enum class EventType {
+    None = 0,
+    KeyDown,
+    KeyUp,
+    MouseMove,
+    MouseDown,
+    MouseUp,
+    Resize,
+};
+
+struct Event {
+    EventType type = EventType::None;
+    int key = 0;
+    char ch = 0;
+    int x = 0;
+    int y = 0;
+    int dx = 0;
+    int dy = 0;
+};
+
+class InputState {
+  public:
+    static constexpr int MAX_KEYS = 260;
+
+    void begin_frame() {
+        std::memset(pressed, 0, sizeof(pressed));
+        std::memset(released, 0, sizeof(released));
+        mouse_dx = 0;
+        mouse_dy = 0;
+        resized_this_frame = false;
+        events.clear();
+        event_cursor = 0;
+    }
+
+    void feed_key(Key k, bool is_down, char ch = 0) { feed_key((int)k, is_down, ch); }
+
+    void feed_key(int key, bool is_down, char ch = 0) {
+        int idx = normalize_key(key);
+        if (idx < 0 || idx >= MAX_KEYS) return;
+        const bool was_down = down[idx];
+        if (is_down && !was_down) {
+            down[idx] = true;
+            pressed[idx] = true;
+            Event ev;
+            ev.type = (idx >= (int)Key::MouseLeft) ? EventType::MouseDown : EventType::KeyDown;
+            ev.key = idx;
+            ev.ch = ch;
+            ev.x = mouse_x;
+            ev.y = mouse_y;
+            events.push_back(ev);
+        } else if (!is_down && was_down) {
+            down[idx] = false;
+            released[idx] = true;
+            Event ev;
+            ev.type = (idx >= (int)Key::MouseLeft) ? EventType::MouseUp : EventType::KeyUp;
+            ev.key = idx;
+            ev.x = mouse_x;
+            ev.y = mouse_y;
+            events.push_back(ev);
+        }
+    }
+
+    void feed_mouse_pos(int x, int y) {
+        if (!has_mouse) {
+            mouse_x = x;
+            mouse_y = y;
+            has_mouse = true;
+            return;
+        }
+        const int dx = x - mouse_x;
+        const int dy = y - mouse_y;
+        if (dx != 0 || dy != 0) {
+            mouse_x = x;
+            mouse_y = y;
+            mouse_dx += dx;
+            mouse_dy += dy;
+            Event ev;
+            ev.type = EventType::MouseMove;
+            ev.x = x;
+            ev.y = y;
+            ev.dx = dx;
+            ev.dy = dy;
+            events.push_back(ev);
+        }
+    }
+
+    void feed_resize(int width, int height) {
+        if (width <= 0 || height <= 0) return;
+        if (width != last_width || height != last_height) {
+            const bool had_prev = (last_width > 0 && last_height > 0);
+            last_width = width;
+            last_height = height;
+            if (had_prev) {
+                resized_this_frame = true;
+                Event ev;
+                ev.type = EventType::Resize;
+                ev.x = width;
+                ev.y = height;
+                events.push_back(ev);
+            }
+        }
+    }
+
+    void poll_events() {
+        begin_frame();
+        int w = 0, h = 0;
+        platform::console_get_size(w, h);
+        if (w > 0 && h > 0) feed_resize(w, h);
+
+#ifdef _WIN32
+        if (!platform::console_has_focus()) {
+            for (int i = 0; i < MAX_KEYS; ++i)
+                if (down[i]) feed_key(i, false);
+            has_mouse = false;
+            return;
+        }
+        feed_key((int)Key::MouseLeft, (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+        feed_key((int)Key::MouseRight, (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+        feed_key((int)Key::MouseMiddle, (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+        for (int vk = 8; vk < 256; ++vk) {
+            const bool is_down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+            char ch = (vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9') || vk == ' ' ? (char)vk : 0;
+            feed_key(vk, is_down, ch);
+        }
+        POINT p{};
+        if (GetCursorPos(&p)) feed_mouse_pos((int)p.x, (int)p.y);
+#else
+        static constexpr auto HOLD = std::chrono::milliseconds(150);
+        auto now = std::chrono::steady_clock::now();
+        auto process_byte = [&](unsigned char b) {
+            if (posix_esc_state == 1) {
+                if (b == '[' || b == 'O') { posix_esc_state = 2; return; }
+                posix_esc_state = 0;
+            } else if (posix_esc_state == 2) {
+                int arrow = 0;
+                if (b == 'A')      { arrow = (int)Key::Up;    --s_arrow_dy; }
+                else if (b == 'B') { arrow = (int)Key::Down;  ++s_arrow_dy; }
+                else if (b == 'C') { arrow = (int)Key::Right; ++s_arrow_dx; }
+                else if (b == 'D') { arrow = (int)Key::Left;  --s_arrow_dx; }
+                if (arrow) {
+                    posix_lt[arrow] = now;
+                    feed_key(arrow, true);
+                }
+                posix_esc_state = 0;
+                return;
+            }
+            if (b == 0x1b) {
+                posix_esc_start = now;
+                posix_esc_state = 1;
+                return;
+            }
+            int k = (int)b;
+            if (b == '\n' || b == '\r') k = (int)Key::Enter;
+            else if (b == 127 || b == 8) k = (int)Key::Backspace;
+            int idx = normalize_key(k);
+            if (idx >= 0 && idx < 256) {
+                posix_lt[idx] = now;
+                char ch = (b >= 32 && b <= 126) ? (char)b : 0;
+                feed_key(idx, true, ch);
+            }
+        };
+
+        if (platform::peeked_char() != -1) {
+            unsigned char b = (unsigned char)platform::peeked_char();
+            platform::peeked_char() = -1;
+            process_byte(b);
+        }
+        unsigned char buf[64];
+        ssize_t n;
+        while ((n = platform::read_available(buf, sizeof(buf))) > 0) {
+            for (ssize_t i = 0; i < n; ++i)
+                process_byte(buf[i]);
+        }
+        if (posix_esc_state && now - posix_esc_start > std::chrono::milliseconds(40)) {
+            if (posix_esc_state == 1) {
+                posix_lt[(int)Key::Escape] = now;
+                feed_key((int)Key::Escape, true);
+            }
+            posix_esc_state = 0;
+        }
+        for (int i = 0; i < 256; ++i) {
+            if (down[i] && now - posix_lt[i] > HOLD)
+                feed_key(i, false);
+        }
+        feed_mouse_pos(s_arrow_dx * 8, s_arrow_dy * 8);
+#endif
+    }
+
+    bool poll_event(Event& out) {
+        if (event_cursor >= events.size()) return false;
+        out = events[event_cursor++];
+        return true;
+    }
+
+    [[nodiscard]] bool is_key_down(int key) const {
+        int idx = normalize_key(key);
+        return idx >= 0 && idx < MAX_KEYS && down[idx];
+    }
+    [[nodiscard]] bool is_key_down(Key k) const { return is_key_down((int)k); }
+
+    [[nodiscard]] bool is_key_pressed(int key) const {
+        int idx = normalize_key(key);
+        return idx >= 0 && idx < MAX_KEYS && pressed[idx];
+    }
+    [[nodiscard]] bool is_key_pressed(Key k) const { return is_key_pressed((int)k); }
+
+    [[nodiscard]] bool is_key_released(int key) const {
+        int idx = normalize_key(key);
+        return idx >= 0 && idx < MAX_KEYS && released[idx];
+    }
+    [[nodiscard]] bool is_key_released(Key k) const { return is_key_released((int)k); }
+
+    [[nodiscard]] bool is_mouse_down(Key btn) const { return is_key_down((int)btn); }
+
+    void mouse_pos(int& x, int& y) const { x = mouse_x; y = mouse_y; }
+    void mouse_delta(int& dx, int& dy) const { dx = mouse_dx; dy = mouse_dy; }
+
+    [[nodiscard]] bool was_resized(int& width, int& height) const {
+        if (!resized_this_frame) return false;
+        width = last_width;
+        height = last_height;
+        return true;
+    }
+
+    [[nodiscard]] int width() const { return last_width; }
+    [[nodiscard]] int height() const { return last_height; }
+
+  private:
+    static int normalize_key(int key) {
+        if (key >= 'a' && key <= 'z') return key - 32;
+        return key;
+    }
+
+    bool down[MAX_KEYS]{};
+    bool pressed[MAX_KEYS]{};
+    bool released[MAX_KEYS]{};
+    int mouse_x = 0, mouse_y = 0;
+    int mouse_dx = 0, mouse_dy = 0;
+    bool has_mouse = false;
+    int last_width = 0, last_height = 0;
+    bool resized_this_frame = false;
+    std::vector<Event> events;
+    size_t event_cursor = 0;
+#ifndef _WIN32
+    std::chrono::steady_clock::time_point posix_lt[256]{};
+    int posix_esc_state = 0;
+    std::chrono::steady_clock::time_point posix_esc_start{};
+#endif
+};
+
 
 // ============================================================
 //  Tile partition helper
@@ -2496,6 +2855,14 @@ struct MotionTriangle {
     }
 };
 
+enum class TerminalProtocol {
+    Ansi = 0,     // Default: Unicode quarter-blocks (2x2 per cell) + 24-bit ANSI
+    AnsiHalf = 1, // Unicode half-blocks (1x2 per cell, '▀') + 24-bit ANSI
+    AnsiFull = 2, // Full-block spaces (1x1 per cell) + 24-bit ANSI background
+    Kitty = 3,    // Kitty Graphics Protocol (24-bit RGB Base64)
+    Sixel = 4,    // DEC Sixel graphics (adaptive 256-color palette + RLE)
+};
+
 class Screen {
   public:
     Screen();
@@ -2506,6 +2873,22 @@ class Screen {
     [[nodiscard]] virtual bool depth_test(int x, int y, float z) const;
     void clear();
     void draw();
+    void draw_ansi_half();
+    void draw_ansi_full();
+    void draw_kitty();
+    void draw_sixel();
+    bool apply_terminal_scroll(int d_cols, int d_rows, std::string& out_prefix);
+    struct MotionFlowStats {
+        float med_dx_px = 0.0f;
+        float med_dy_px = 0.0f;
+        float mean_speed_cells = 0.0f;
+        float consensus = 0.0f; // fraction of samples within +/- 1.5 cells of median
+    };
+    MotionFlowStats estimate_motion_flow(const Mat4& view_xform,
+                                         float src_fx, float src_fy,
+                                         float dst_fx, float dst_fy,
+                                         int dst_w, int dst_h,
+                                         int cell_w, int cell_h) const;
     [[nodiscard]] size_t draw_band_max_bytes(int y_start, int y_end) const {
         const int cols = width / 2;
         if (y_start < 0 || y_end > height / 2 || y_start >= y_end || cols <= 0) return 0;
@@ -2547,6 +2930,8 @@ class Screen {
     int width = 0, height = 0;
     int color_diff_threshold = 0;
     int ansi_tolerance = 0; // Max per-channel deviation from a computed foreground/background color.
+    int adaptive_encode_level = 0; // 0 = quarter (2x2), 1 = half-block (1x2), 2 = full-block (1x1) without changing resolution
+    TerminalProtocol protocol = TerminalProtocol::Ansi;
     bool SSAA = false, show_fps = false;
 
   private:
@@ -2554,9 +2939,17 @@ class Screen {
     static double fps_min, fps_max;
     static std::string fps_display;
     friend class Renderer;
-    bool prepare_draw();
+    struct EncodedCell {
+        Color fg = 0xFFFFFFFFu;
+        Color bg = 0xFFFFFFFFu;
+        uint8_t mask = 255;
+        bool operator==(const EncodedCell&) const = default;
+    };
+    bool prepare_draw(bool* out_clear = nullptr);
     std::vector<char> draw_scratch;
-    int prev_width = 0, taa_width = 0, prev_tolerance = 0;
+    std::vector<EncodedCell> prev_cells;
+    int prev_width = 0, taa_width = 0, prev_tolerance = 0, prev_encode_level = 0;
+    TerminalProtocol prev_protocol = TerminalProtocol::Ansi;
     std::vector<Color> taa_history, aa_scratch;
     std::vector<float> taa_depth;
     std::vector<Vec2f> velocity;
@@ -3139,6 +3532,11 @@ class Renderer {
     void update();
     void controller();
 
+    void poll_events() { input_state.poll_events(); }
+    bool poll_event(Event& ev) { return input_state.poll_event(ev); }
+    InputState& input() { return input_state; }
+    const InputState& input() const { return input_state; }
+
     void set_camera_pos(const Vec4& pos);
     void set_aa(AA mode);
     void set_async_io(bool enabled);
@@ -3146,7 +3544,26 @@ class Renderer {
     // The default remains lossless for callers that need every submitted frame.
     void set_skip_busy_frames(bool enabled) { skip_busy_frames = enabled; }
     void set_color_threshold(int threshold);
-    void set_ansi_tolerance(int tolerance) { screen.ansi_tolerance = std::clamp(tolerance, 0, 32); }
+    void set_ansi_tolerance(int tolerance) {
+        base_ansi_tolerance = std::clamp(tolerance, 0, 32);
+        screen.ansi_tolerance = base_ansi_tolerance;
+    }
+    void set_terminal_protocol(TerminalProtocol proto) {
+        base_protocol = proto;
+        screen.protocol = proto;
+    }
+    [[nodiscard]] TerminalProtocol terminal_protocol() const { return base_protocol; }
+    static TerminalProtocol detect_terminal_protocol();
+    void set_scroll_compensation(bool enabled) { scroll_compensation_enabled = enabled; }
+    [[nodiscard]] bool scroll_compensation() const { return scroll_compensation_enabled; }
+    void set_adaptive_ansi(bool enabled) {
+        adaptive_ansi_enabled = enabled;
+        if (!enabled) {
+            screen.adaptive_encode_level = 0;
+            smooth_motion_cps = 0.0f;
+        }
+    }
+    [[nodiscard]] bool adaptive_ansi() const { return adaptive_ansi_enabled; }
     void set_fog(bool enabled, Vec3 color = Vec3(18, 22, 32), float start = 15.0f, float end = 65.0f);
     void set_shadows(bool enabled, int resolution = 512, float bias = 0.25f);
     void invalidate_shadow_map() { for (auto& e : shadow_caches) e.valid = false; }
@@ -3256,6 +3673,7 @@ class Renderer {
     const Output output;
     Camera camera;
     Screen screen;
+    InputState input_state;
     // The indirection keeps returned addresses stable when unrelated groups move or grow.
     template<class T>
     class SceneObjects {
@@ -3379,6 +3797,18 @@ class Renderer {
     bool track_motion = false;
     Vec4 prev_cam_pos{ 1e9f, 1e9f, 1e9f, 1 };
     float prev_cam_ax = 1e9f, prev_cam_ay = 1e9f;
+    bool scroll_compensation_enabled = false;
+    bool adaptive_ansi_enabled = false;
+    int base_ansi_tolerance = 0;
+    int base_color_threshold = 0;
+    TerminalProtocol base_protocol = TerminalProtocol::Ansi;
+    bool pres_cam_valid = false;
+    Mat4 pres_view;
+    bool adapt_cam_valid = false;
+    Mat4 adapt_inv_view;
+    float adapt_fx = 0.0f, adapt_fy = 0.0f;
+    float smooth_motion_cps = 0.0f;
+    std::chrono::steady_clock::time_point adapt_last_time{};
     TileScreen main_ts{ 0, 0, 0, 0, 0, 0 };
     std::vector<std::thread> workers;
     std::mutex mtx;
@@ -3695,6 +4125,602 @@ Mesh::Sphere(const Vec4& center,
     return mesh;
 }
 
+// ── Image Decoders (PNG, BMP, TGA, PPM) ──────────────────────────
+namespace detail {
+
+inline uint16_t read_u16_le(const uint8_t* p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+inline uint32_t read_u32_le(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+inline int32_t read_i32_le(const uint8_t* p) {
+    return (int32_t)read_u32_le(p);
+}
+inline uint32_t read_u32_be(const uint8_t* p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+struct BitReader {
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+    size_t byte_pos = 0;
+    uint32_t bit_buf = 0;
+    int bit_count = 0;
+
+    bool ensure(int n) {
+        while (bit_count < n) {
+            if (byte_pos >= size) return false;
+            bit_buf |= (uint32_t)data[byte_pos++] << bit_count;
+            bit_count += 8;
+        }
+        return true;
+    }
+    bool read_bits(int n, uint32_t& out) {
+        if (!ensure(n)) return false;
+        out = bit_buf & ((1u << n) - 1u);
+        bit_buf >>= n;
+        bit_count -= n;
+        return true;
+    }
+    void align_byte() {
+        int drop = bit_count & 7;
+        bit_buf >>= drop;
+        bit_count -= drop;
+    }
+    bool read_bytes(uint8_t* dst, size_t n) {
+        align_byte();
+        while (n > 0 && bit_count >= 8) {
+            *dst++ = (uint8_t)(bit_buf & 0xFF);
+            bit_buf >>= 8;
+            bit_count -= 8;
+            --n;
+        }
+        if (byte_pos + n > size) return false;
+        if (n > 0) {
+            std::memcpy(dst, data + byte_pos, n);
+            byte_pos += n;
+        }
+        return true;
+    }
+};
+
+struct HuffTree {
+    static constexpr int MAX_BITS = 15;
+    int counts[MAX_BITS + 1]{};
+    int offsets[MAX_BITS + 1]{};
+    std::vector<int> symbols;
+
+    bool build(const int* lengths, int num_syms) {
+        std::memset(counts, 0, sizeof(counts));
+        for (int i = 0; i < num_syms; ++i) {
+            if (lengths[i] < 0 || lengths[i] > MAX_BITS) return false;
+            if (lengths[i] > 0) counts[lengths[i]]++;
+        }
+        int total = 0;
+        for (int b = 1; b <= MAX_BITS; ++b) {
+            offsets[b] = total;
+            total += counts[b];
+        }
+        symbols.assign((size_t)total, 0);
+        int cur[MAX_BITS + 1]{};
+        std::memcpy(cur, offsets, sizeof(offsets));
+        for (int i = 0; i < num_syms; ++i) {
+            int len = lengths[i];
+            if (len > 0) symbols[(size_t)cur[len]++] = i;
+        }
+        return true;
+    }
+
+    bool decode(BitReader& br, int& sym) const {
+        int code = 0;
+        int first = 0;
+        for (int len = 1; len <= MAX_BITS; ++len) {
+            uint32_t bit = 0;
+            if (!br.read_bits(1, bit)) return false;
+            code |= (int)bit;
+            int count = counts[len];
+            if (code - count < first) {
+                int idx = offsets[len] + (code - first);
+                if (idx < 0 || (size_t)idx >= symbols.size()) return false;
+                sym = symbols[(size_t)idx];
+                return true;
+            }
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        return false;
+    }
+};
+
+inline bool inflate_zlib(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out, size_t max_out) {
+    if (!src || src_len < 6) return false;
+    uint8_t cmf = src[0], flg = src[1];
+    if ((cmf & 0x0F) != 8 || (cmf >> 4) > 7) return false;
+    if (((uint32_t)cmf * 256u + (uint32_t)flg) % 31u != 0) return false;
+    if (flg & 0x20) return false; // FDICT not supported
+
+    BitReader br{ src + 2, src_len - 2, 0, 0, 0 };
+    static constexpr int len_base[29] = {
+        3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258
+    };
+    static constexpr int len_extra[29] = {
+        0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0
+    };
+    static constexpr int dist_base[30] = {
+        1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,
+        1025,1537,2049,3073,4097,6145,8193,12289,16385,24577
+    };
+    static constexpr int dist_extra[30] = {
+        0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13
+    };
+    static constexpr int cl_order[19] = {
+        16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15
+    };
+
+    out.clear();
+    uint32_t bfinal = 0;
+    do {
+        uint32_t btype = 0;
+        if (!br.read_bits(1, bfinal) || !br.read_bits(2, btype)) return false;
+        if (btype == 0) {
+            uint8_t hdr[4]{};
+            if (!br.read_bytes(hdr, 4)) return false;
+            uint16_t len = read_u16_le(hdr);
+            uint16_t nlen = read_u16_le(hdr + 2);
+            if ((uint16_t)(len ^ 0xFFFFu) != nlen) return false;
+            if (out.size() + len > max_out) return false;
+            size_t old_sz = out.size();
+            out.resize(old_sz + len);
+            if (!br.read_bytes(out.data() + old_sz, len)) return false;
+        } else if (btype == 1 || btype == 2) {
+            HuffTree lit_tree, dist_tree;
+            if (btype == 1) {
+                int ll[288]{}, dl[32]{};
+                for (int i = 0; i <= 143; ++i) ll[i] = 8;
+                for (int i = 144; i <= 255; ++i) ll[i] = 9;
+                for (int i = 256; i <= 279; ++i) ll[i] = 7;
+                for (int i = 280; i <= 287; ++i) ll[i] = 8;
+                for (int i = 0; i < 32; ++i) dl[i] = 5;
+                if (!lit_tree.build(ll, 288) || !dist_tree.build(dl, 32)) return false;
+            } else {
+                uint32_t hlit = 0, hdist = 0, hclen = 0;
+                if (!br.read_bits(5, hlit) || !br.read_bits(5, hdist) || !br.read_bits(4, hclen)) return false;
+                int nlit = (int)hlit + 257;
+                int ndist = (int)hdist + 1;
+                int ncl = (int)hclen + 4;
+                if (nlit > 286 || ndist > 30) return false;
+                int cl_lens[19]{};
+                for (int i = 0; i < ncl; ++i) {
+                    uint32_t v = 0;
+                    if (!br.read_bits(3, v)) return false;
+                    cl_lens[cl_order[i]] = (int)v;
+                }
+                HuffTree cl_tree;
+                if (!cl_tree.build(cl_lens, 19)) return false;
+                int all_lens[286 + 30]{};
+                int total = nlit + ndist;
+                int idx = 0;
+                while (idx < total) {
+                    int sym = 0;
+                    if (!cl_tree.decode(br, sym)) return false;
+                    if (sym < 16) {
+                        all_lens[idx++] = sym;
+                    } else {
+                        int rep = 0, val = 0;
+                        uint32_t extra = 0;
+                        if (sym == 16) {
+                            if (idx == 0 || !br.read_bits(2, extra)) return false;
+                            val = all_lens[idx - 1];
+                            rep = 3 + (int)extra;
+                        } else if (sym == 17) {
+                            if (!br.read_bits(3, extra)) return false;
+                            rep = 3 + (int)extra;
+                        } else if (sym == 18) {
+                            if (!br.read_bits(7, extra)) return false;
+                            rep = 11 + (int)extra;
+                        } else {
+                            return false;
+                        }
+                        if (idx + rep > total) return false;
+                        for (int k = 0; k < rep; ++k) all_lens[idx++] = val;
+                    }
+                }
+                if (!lit_tree.build(all_lens, nlit) || !dist_tree.build(all_lens + nlit, ndist)) return false;
+            }
+
+            while (true) {
+                int sym = 0;
+                if (!lit_tree.decode(br, sym)) return false;
+                if (sym < 256) {
+                    if (out.size() >= max_out) return false;
+                    out.push_back((uint8_t)sym);
+                } else if (sym == 256) {
+                    break;
+                } else {
+                    int lidx = sym - 257;
+                    if (lidx < 0 || lidx >= 29) return false;
+                    uint32_t lex = 0;
+                    if (len_extra[lidx] > 0 && !br.read_bits(len_extra[lidx], lex)) return false;
+                    int match_len = len_base[lidx] + (int)lex;
+                    int dsym = 0;
+                    if (!dist_tree.decode(br, dsym) || dsym < 0 || dsym >= 30) return false;
+                    uint32_t dex = 0;
+                    if (dist_extra[dsym] > 0 && !br.read_bits(dist_extra[dsym], dex)) return false;
+                    size_t dist = (size_t)(dist_base[dsym] + (int)dex);
+                    if (dist == 0 || dist > out.size() || out.size() + (size_t)match_len > max_out) return false;
+                    for (int k = 0; k < match_len; ++k)
+                        out.push_back(out[out.size() - dist]);
+                }
+            }
+        } else {
+            return false;
+        }
+    } while (!bfinal);
+    return true;
+}
+
+inline uint8_t paeth_predictor(int a, int b, int c) {
+    int p = a + b - c;
+    int pa = std::abs(p - a);
+    int pb = std::abs(p - b);
+    int pc = std::abs(p - c);
+    if (pa <= pb && pa <= pc) return (uint8_t)a;
+    if (pb <= pc) return (uint8_t)b;
+    return (uint8_t)c;
+}
+
+inline bool png_unfilter(const uint8_t* src, size_t src_stride, int w, int h, int bpp, std::vector<uint8_t>& out) {
+    const size_t row_bytes = (size_t)w * (size_t)bpp;
+    if (src_stride != row_bytes + 1) return false;
+    out.assign((size_t)h * row_bytes, 0);
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* in_row = src + (size_t)y * src_stride;
+        uint8_t* cur = out.data() + (size_t)y * row_bytes;
+        const uint8_t* prev = (y > 0) ? (out.data() + (size_t)(y - 1) * row_bytes) : nullptr;
+        uint8_t ftype = in_row[0];
+        const uint8_t* raw = in_row + 1;
+        for (size_t i = 0; i < row_bytes; ++i) {
+            uint8_t a = (i >= (size_t)bpp) ? cur[i - (size_t)bpp] : 0;
+            uint8_t b = prev ? prev[i] : 0;
+            uint8_t c = (prev && i >= (size_t)bpp) ? prev[i - (size_t)bpp] : 0;
+            uint8_t val = raw[i];
+            switch (ftype) {
+                case 0: cur[i] = val; break;
+                case 1: cur[i] = (uint8_t)(val + a); break;
+                case 2: cur[i] = (uint8_t)(val + b); break;
+                case 3: cur[i] = (uint8_t)(val + ((int)a + (int)b) / 2); break;
+                case 4: cur[i] = (uint8_t)(val + paeth_predictor(a, b, c)); break;
+                default: return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline std::shared_ptr<Texture> decode_png(const uint8_t* data, size_t size) {
+    static constexpr uint8_t sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+    if (size < 8 || std::memcmp(data, sig, 8) != 0) return nullptr;
+
+    int width = 0, height = 0, bit_depth = 0, color_type = 0, interlace = 0;
+    bool has_ihdr = false;
+    std::vector<uint8_t> plte, trns, idat;
+    size_t pos = 8;
+    while (pos + 12 <= size) {
+        uint32_t clen = read_u32_be(data + pos);
+        const char* ctype = (const char*)(data + pos + 4);
+        pos += 8;
+        if ((uint64_t)pos + clen + 4 > size) return nullptr;
+        const uint8_t* cdata = data + pos;
+        if (std::memcmp(ctype, "IHDR", 4) == 0) {
+            if (clen != 13) return nullptr;
+            width = (int)read_u32_be(cdata);
+            height = (int)read_u32_be(cdata + 4);
+            bit_depth = cdata[8];
+            color_type = cdata[9];
+            if (cdata[10] != 0 || cdata[11] != 0) return nullptr;
+            interlace = cdata[12];
+            if (width <= 0 || height <= 0 || width > 32768 || height > 32768) return nullptr;
+            if ((bit_depth != 8 && bit_depth != 16) || (interlace != 0 && interlace != 1)) return nullptr;
+            if (color_type != 0 && color_type != 2 && color_type != 3 && color_type != 4 && color_type != 6) return nullptr;
+            if (color_type == 3 && bit_depth != 8) return nullptr;
+            has_ihdr = true;
+        } else if (std::memcmp(ctype, "PLTE", 4) == 0) {
+            plte.assign(cdata, cdata + clen);
+        } else if (std::memcmp(ctype, "tRNS", 4) == 0) {
+            trns.assign(cdata, cdata + clen);
+        } else if (std::memcmp(ctype, "IDAT", 4) == 0) {
+            idat.insert(idat.end(), cdata, cdata + clen);
+        } else if (std::memcmp(ctype, "IEND", 4) == 0) {
+            break;
+        }
+        pos += (size_t)clen + 4;
+    }
+    if (!has_ihdr || idat.empty()) return nullptr;
+    if (color_type == 3 && plte.size() < 3) return nullptr;
+
+    int channels = 1;
+    if (color_type == 2) channels = 3;
+    else if (color_type == 4) channels = 2;
+    else if (color_type == 6) channels = 4;
+    const int bpp = channels * (bit_depth / 8);
+
+    const size_t max_raw = (size_t)height * ((size_t)width * (size_t)bpp + 16) + 64;
+    std::vector<uint8_t> raw;
+    if (!inflate_zlib(idat.data(), idat.size(), raw, max_raw)) return nullptr;
+
+    auto tex = std::make_shared<Texture>();
+    tex->width = width;
+    tex->height = height;
+    tex->pixels.resize((size_t)width * (size_t)height, 0);
+    std::vector<uint8_t> alpha_buf((size_t)width * (size_t)height, 255);
+    bool any_alpha = false;
+
+    auto emit_pixel = [&](int x, int y, const uint8_t* px) {
+        uint8_t r = 0, g = 0, b = 0, a = 255;
+        const int step = bit_depth / 8;
+        if (color_type == 0) {
+            r = g = b = px[0];
+            if (trns.size() >= 2 && step == 1 && px[0] == trns[1]) a = 0;
+        } else if (color_type == 2) {
+            r = px[0]; g = px[step]; b = px[2 * step];
+            if (trns.size() >= 6 && step == 1 && r == trns[1] && g == trns[3] && b == trns[5]) a = 0;
+        } else if (color_type == 3) {
+            size_t pidx = (size_t)px[0] * 3;
+            if (pidx + 2 < plte.size()) { r = plte[pidx]; g = plte[pidx + 1]; b = plte[pidx + 2]; }
+            if (px[0] < trns.size()) a = trns[px[0]];
+        } else if (color_type == 4) {
+            r = g = b = px[0];
+            a = px[step];
+        } else if (color_type == 6) {
+            r = px[0]; g = px[step]; b = px[2 * step]; a = px[3 * step];
+        }
+        size_t idx = (size_t)y * (size_t)width + (size_t)x;
+        tex->pixels[idx] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+        alpha_buf[idx] = a;
+        if (a < 255) any_alpha = true;
+    };
+
+    if (interlace == 0) {
+        const size_t stride = (size_t)width * (size_t)bpp + 1;
+        if (raw.size() < stride * (size_t)height) return nullptr;
+        std::vector<uint8_t> unfilt;
+        if (!png_unfilter(raw.data(), stride, width, height, bpp, unfilt)) return nullptr;
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x)
+                emit_pixel(x, y, unfilt.data() + ((size_t)y * (size_t)width + (size_t)x) * (size_t)bpp);
+    } else {
+        static constexpr int x0[7] = { 0, 4, 0, 2, 0, 1, 0 };
+        static constexpr int y0[7] = { 0, 0, 4, 0, 2, 0, 1 };
+        static constexpr int xs[7] = { 8, 8, 4, 4, 2, 2, 1 };
+        static constexpr int ys[7] = { 8, 8, 8, 4, 4, 2, 2 };
+        size_t offset = 0;
+        for (int p = 0; p < 7; ++p) {
+            int pw = (width - x0[p] + xs[p] - 1) / xs[p];
+            int ph = (height - y0[p] + ys[p] - 1) / ys[p];
+            if (pw <= 0 || ph <= 0) continue;
+            size_t stride = (size_t)pw * (size_t)bpp + 1;
+            size_t pass_bytes = stride * (size_t)ph;
+            if (offset + pass_bytes > raw.size()) return nullptr;
+            std::vector<uint8_t> unfilt;
+            if (!png_unfilter(raw.data() + offset, stride, pw, ph, bpp, unfilt)) return nullptr;
+            offset += pass_bytes;
+            for (int py = 0; py < ph; ++py)
+                for (int px = 0; px < pw; ++px)
+                    emit_pixel(x0[p] + px * xs[p], y0[p] + py * ys[p],
+                               unfilt.data() + ((size_t)py * (size_t)pw + (size_t)px) * (size_t)bpp);
+        }
+    }
+
+    if (any_alpha) {
+        tex->alpha = std::move(alpha_buf);
+        tex->has_alpha = true;
+    }
+    return tex;
+}
+
+inline std::shared_ptr<Texture> decode_bmp(const uint8_t* data, size_t size) {
+    if (size < 54 || data[0] != 'B' || data[1] != 'M') return nullptr;
+    uint32_t data_off = read_u32_le(data + 10);
+    uint32_t dib_size = read_u32_le(data + 14);
+    if (dib_size < 40 || data_off > size) return nullptr;
+    int32_t w = read_i32_le(data + 18);
+    int32_t h_raw = read_i32_le(data + 22);
+    uint16_t planes = read_u16_le(data + 26);
+    uint16_t bpp = read_u16_le(data + 28);
+    uint32_t comp = read_u32_le(data + 30);
+    bool top_down = h_raw < 0;
+    int32_t h = top_down ? -h_raw : h_raw;
+    if (w <= 0 || h <= 0 || w > 32768 || h > 32768 || planes != 1) return nullptr;
+    if ((bpp != 24 && bpp != 32) || (comp != 0 && !(bpp == 32 && comp == 3))) return nullptr;
+
+    size_t row_bytes = (((size_t)w * (size_t)(bpp / 8) + 3u) / 4u) * 4u;
+    if ((uint64_t)data_off + (uint64_t)row_bytes * (uint64_t)h > size) return nullptr;
+
+    auto tex = std::make_shared<Texture>();
+    tex->width = w;
+    tex->height = h;
+    tex->pixels.resize((size_t)w * (size_t)h);
+    std::vector<uint8_t> alpha_buf((size_t)w * (size_t)h, 255);
+    bool any_alpha = false;
+    const int ch = bpp / 8;
+
+    for (int y = 0; y < h; ++y) {
+        int dst_y = top_down ? y : (h - 1 - y);
+        const uint8_t* row = data + data_off + (size_t)y * row_bytes;
+        for (int x = 0; x < w; ++x) {
+            uint8_t b = row[(size_t)x * ch + 0];
+            uint8_t g = row[(size_t)x * ch + 1];
+            uint8_t r = row[(size_t)x * ch + 2];
+            uint8_t a = (ch == 4) ? row[(size_t)x * ch + 3] : 255;
+            size_t idx = (size_t)dst_y * (size_t)w + (size_t)x;
+            tex->pixels[idx] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+            alpha_buf[idx] = a;
+            if (a < 255) any_alpha = true;
+        }
+    }
+    if (any_alpha) {
+        tex->alpha = std::move(alpha_buf);
+        tex->has_alpha = true;
+    }
+    return tex;
+}
+
+inline std::shared_ptr<Texture> decode_tga(const uint8_t* data, size_t size) {
+    if (size < 18) return nullptr;
+    uint8_t id_len = data[0];
+    uint8_t cmap_type = data[1];
+    uint8_t img_type = data[2];
+    uint16_t cmap_len = read_u16_le(data + 5);
+    uint8_t cmap_bpp = data[7];
+    int w = (int)read_u16_le(data + 12);
+    int h = (int)read_u16_le(data + 14);
+    int bpp = data[16];
+    uint8_t desc = data[17];
+    if (w <= 0 || h <= 0 || w > 32768 || h > 32768) return nullptr;
+    if (img_type != 2 && img_type != 3 && img_type != 10 && img_type != 11) return nullptr;
+    if (bpp != 8 && bpp != 24 && bpp != 32) return nullptr;
+
+    size_t pos = 18 + (size_t)id_len;
+    if (cmap_type == 1) pos += (size_t)cmap_len * (size_t)((cmap_bpp + 7) / 8);
+    if (pos >= size) return nullptr;
+
+    const size_t count = (size_t)w * (size_t)h;
+    const int ch = bpp / 8;
+    const bool rle = (img_type == 10 || img_type == 11);
+    const bool top_down = (desc & 0x20) != 0;
+
+    auto tex = std::make_shared<Texture>();
+    tex->width = w;
+    tex->height = h;
+    tex->pixels.resize(count);
+    std::vector<uint8_t> alpha_buf(count, 255);
+    bool any_alpha = false;
+
+    auto write_px = [&](size_t idx, const uint8_t* px) {
+        int x = (int)(idx % (size_t)w);
+        int y = (int)(idx / (size_t)w);
+        int dst_y = top_down ? y : (h - 1 - y);
+        size_t di = (size_t)dst_y * (size_t)w + (size_t)x;
+        uint8_t r = 0, g = 0, b = 0, a = 255;
+        if (ch == 1) { r = g = b = px[0]; }
+        else { b = px[0]; g = px[1]; r = px[2]; if (ch == 4) a = px[3]; }
+        tex->pixels[di] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+        alpha_buf[di] = a;
+        if (a < 255) any_alpha = true;
+    };
+
+    if (!rle) {
+        if (pos + count * (size_t)ch > size) return nullptr;
+        for (size_t i = 0; i < count; ++i)
+            write_px(i, data + pos + i * (size_t)ch);
+    } else {
+        size_t idx = 0;
+        while (idx < count) {
+            if (pos >= size) return nullptr;
+            uint8_t hdr = data[pos++];
+            size_t run = (size_t)(hdr & 0x7F) + 1;
+            if (idx + run > count) return nullptr;
+            if (hdr & 0x80) {
+                if (pos + (size_t)ch > size) return nullptr;
+                for (size_t k = 0; k < run; ++k) write_px(idx++, data + pos);
+                pos += (size_t)ch;
+            } else {
+                if (pos + run * (size_t)ch > size) return nullptr;
+                for (size_t k = 0; k < run; ++k) {
+                    write_px(idx++, data + pos);
+                    pos += (size_t)ch;
+                }
+            }
+        }
+    }
+    if (any_alpha) {
+        tex->alpha = std::move(alpha_buf);
+        tex->has_alpha = true;
+    }
+    return tex;
+}
+
+} // namespace detail
+
+std::shared_ptr<Texture>
+Texture::LoadFromMemory(const uint8_t* data, size_t size) {
+    if (!data || size < 4) return nullptr;
+    if (size >= 8 && data[0] == 137 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G')
+        return detail::decode_png(data, size);
+    if (data[0] == 'B' && data[1] == 'M')
+        return detail::decode_bmp(data, size);
+    if (data[0] == 'P' && (data[1] == '2' || data[1] == '3' || data[1] == '5' || data[1] == '6')) {
+        // Netpbm from memory: write or parse via temp? Parse directly in-memory for P5/P6/P2/P3.
+        const char* p = (const char*)data;
+        const char* end = p + size;
+        auto is_sp = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
+        auto read_num = [&](int limit, int& val) -> bool {
+            while (p < end && (is_sp(*p) || *p == '#')) {
+                if (*p == '#') while (p < end && *p != '\n' && *p != '\r') ++p;
+                else ++p;
+            }
+            if (p >= end || *p < '0' || *p > '9') return false;
+            val = 0;
+            while (p < end && *p >= '0' && *p <= '9') {
+                val = val * 10 + (*p++ - '0');
+                if (val > limit) return false;
+            }
+            return true;
+        };
+        char kind = p[1];
+        p += 2;
+        if (p >= end || !is_sp(*p)) return nullptr;
+        int w = 0, h = 0, maxval = 0;
+        if (!read_num(32768, w) || !w || !read_num(32768, h) || !h || !read_num(65535, maxval) || !maxval)
+            return nullptr;
+        int channels = (kind == '2' || kind == '5') ? 1 : 3;
+        bool binary = (kind == '5' || kind == '6');
+        if (binary) {
+            if (p >= end || !is_sp(*p)) return nullptr;
+            if (*p == '\r' && p + 1 < end && p[1] == '\n') p += 2;
+            else ++p;
+        }
+        auto tex = std::make_shared<Texture>();
+        tex->width = w;
+        tex->height = h;
+        tex->pixels.reserve((size_t)w * (size_t)h);
+        int bytes = maxval > 255 ? 2 : 1;
+        for (int i = 0; i < w * h; ++i) {
+            int rgb[3]{};
+            for (int c = 0; c < channels; ++c) {
+                int s = 0;
+                if (binary) {
+                    if (p + bytes > end) return nullptr;
+                    s = (uint8_t)*p++;
+                    if (bytes == 2) s = (s << 8) | (uint8_t)*p++;
+                    if (s > maxval) return nullptr;
+                } else if (!read_num(maxval, s)) return nullptr;
+                rgb[c] = s * 255 / maxval;
+            }
+            if (channels == 1) rgb[1] = rgb[2] = rgb[0];
+            tex->pixels.push_back(pack_color(Vec3(rgb[0], rgb[1], rgb[2])));
+        }
+        return tex;
+    }
+    return detail::decode_tga(data, size);
+}
+
+std::shared_ptr<Texture>
+Texture::Load(const char* path) {
+    if (!path) return nullptr;
+    detail::File fp(fopen(path, "rb"));
+    if (!fp) return nullptr;
+    if (fseek(fp.get(), 0, SEEK_END) != 0) return nullptr;
+    long sz = ftell(fp.get());
+    if (sz <= 0 || sz > 256L * 1024L * 1024L) return nullptr;
+    rewind(fp.get());
+    std::vector<uint8_t> buf((size_t)sz);
+    if (fread(buf.data(), 1, buf.size(), fp.get()) != buf.size()) return nullptr;
+    return LoadFromMemory(buf.data(), buf.size());
+}
+
 // ── OBJ + MTL loader ─────────────────────────────────────────────
 //  Parses Wavefront .obj files with optional .mtl material library.
 //  - Handles v/vt/vn and fan-triangulated faces, o/g grouping, mtllib / usemtl
@@ -3711,6 +4737,8 @@ struct MtlEntry {
     Vec3 diffuse = Vec3(200, 200, 200);
     Material mat = Material{ 0.4f, 0.8f, 0.3f };
     bool has_ka = false, has_kd = false, has_ks = false, has_ns = false;
+    bool has_ke = false, has_pm = false, has_pr = false;
+    std::string map_kd, map_bump, map_d, map_ke;
 };
 
 static bool
@@ -3809,6 +4837,38 @@ load_mtl(const char* path) {
                 cur.mat.ns = ns;
                 cur.has_ns = true;
             }
+        } else if (kw_len == 2 && strncmp(kw, "Ke", 2) == 0) {
+            float r, g, b;
+            if (obj_float3(p, r, g, b)) {
+                cur.mat.emissive_r = std::max(0.0f, r);
+                cur.mat.emissive_g = std::max(0.0f, g);
+                cur.mat.emissive_b = std::max(0.0f, b);
+                cur.mat.emissive_strength = (r > 0.0f || g > 0.0f || b > 0.0f) ? 1.0f : 0.0f;
+                cur.has_ke = true;
+            }
+        } else if (kw_len == 2 && strncmp(kw, "Pm", 2) == 0) {
+            float pm;
+            if (obj_float(p, pm)) {
+                cur.mat.metallic = std::clamp(pm, 0.0f, 1.0f);
+                cur.mat.pbr = true;
+                cur.has_pm = true;
+            }
+        } else if (kw_len == 2 && strncmp(kw, "Pr", 2) == 0) {
+            float pr;
+            if (obj_float(p, pr)) {
+                cur.mat.roughness = std::clamp(pr, 0.045f, 1.0f);
+                cur.mat.pbr = true;
+                cur.has_pr = true;
+            }
+        } else if (kw_len == 6 && strncmp(kw, "map_Kd", 6) == 0) {
+            cur.map_kd = trim_ws_and_comment(p);
+        } else if ((kw_len == 8 && strncmp(kw, "map_Bump", 8) == 0) ||
+                   (kw_len == 4 && strncmp(kw, "bump", 4) == 0)) {
+            cur.map_bump = trim_ws_and_comment(p);
+        } else if (kw_len == 5 && strncmp(kw, "map_d", 5) == 0) {
+            cur.map_d = trim_ws_and_comment(p);
+        } else if (kw_len == 6 && strncmp(kw, "map_Ke", 6) == 0) {
+            cur.map_ke = trim_ws_and_comment(p);
         }
     }
     flush();
@@ -3915,16 +4975,32 @@ Mesh::LoadOBJ(const char* path, const std::vector<Vec3>& colors, const Material&
     const Vec3 default_color = colors.empty() ? Vec3(200, 200, 200) : colors.front();
     Vec3 cur_color = default_color;
     Material cur_mat = material;
+    std::shared_ptr<Texture> cur_tex, cur_normal_map, cur_emissive_map;
+    std::unordered_map<std::string, std::shared_ptr<Texture>> tex_cache;
+    auto load_cached_tex = [&](const std::string& rel) -> std::shared_ptr<Texture> {
+        if (rel.empty()) return nullptr;
+        auto it = tex_cache.find(rel);
+        if (it != tex_cache.end()) return it->second;
+        auto t = Texture::Load((base + rel).c_str());
+        if (!t) t = Texture::Load(rel.c_str());
+        tex_cache[rel] = t;
+        return t;
+    };
     auto flush = [&]() {
         if (mesh.indices.empty()) return;
         mesh.colors.assign(mesh.indices.size(), cur_color);
         mesh.material = cur_mat;
+        mesh.texture = cur_tex;
+        mesh.normal_map = cur_normal_map;
+        mesh.emissive_map = cur_emissive_map;
         if (mesh_has_vn) {
             if (missing_vn) mesh.compute_smooth_normals();
             else mesh.normals.resize(mesh.vertices.size());
             for (const auto& [corner, index] : remap)
                 if (corner.vn >= 0) mesh.normals[(size_t)index] = vnorms[(size_t)corner.vn];
         }
+        if (mesh.normal_map && mesh.tangents.size() != mesh.vertices.size())
+            mesh.compute_tangents();
         remap.clear();
         mesh_has_vn = missing_vn = false;
 
@@ -3981,6 +5057,9 @@ Mesh::LoadOBJ(const char* path, const std::vector<Vec3>& colors, const Material&
             flush();
             cur_color = default_color;
             cur_mat = material;
+            cur_tex.reset();
+            cur_normal_map.reset();
+            cur_emissive_map.reset();
             std::string name = trim_ws_and_comment(p);
             auto* entry = obj_find_mtl(mtl_lib, name);
             if (entry) {
@@ -3988,6 +5067,26 @@ Mesh::LoadOBJ(const char* path, const std::vector<Vec3>& colors, const Material&
                 if (entry->has_ka) cur_mat.k_ambient = entry->mat.k_ambient;
                 if (entry->has_ks) cur_mat.k_specular = entry->mat.k_specular;
                 if (entry->has_ns) cur_mat.ns = entry->mat.ns;
+                if (entry->has_ke) {
+                    cur_mat.emissive_r = entry->mat.emissive_r;
+                    cur_mat.emissive_g = entry->mat.emissive_g;
+                    cur_mat.emissive_b = entry->mat.emissive_b;
+                    cur_mat.emissive_strength = entry->mat.emissive_strength;
+                }
+                if (entry->has_pm) { cur_mat.metallic = entry->mat.metallic; cur_mat.pbr = true; }
+                if (entry->has_pr) { cur_mat.roughness = entry->mat.roughness; cur_mat.pbr = true; }
+                cur_tex = load_cached_tex(entry->map_kd);
+                if (cur_tex && !entry->map_d.empty() && !cur_tex->has_alpha) {
+                    auto mask = load_cached_tex(entry->map_d);
+                    if (mask && mask->width == cur_tex->width && mask->height == cur_tex->height) {
+                        cur_tex->alpha.resize(cur_tex->pixels.size());
+                        for (size_t i = 0; i < cur_tex->pixels.size(); ++i)
+                            cur_tex->alpha[i] = (uint8_t)((mask->pixels[i] >> 16) & 0xFF);
+                        cur_tex->has_alpha = true;
+                    }
+                }
+                cur_normal_map = load_cached_tex(entry->map_bump);
+                cur_emissive_map = load_cached_tex(entry->map_ke);
             }
         } else if (kw_len == 1 && (kw[0] == 'o' || kw[0] == 'g')) {
             flush();
@@ -4031,6 +5130,648 @@ Mesh::LoadOBJ(const char* path, const std::vector<Vec3>& colors, const Material&
     flush();
     return result;
 }
+
+// ── glTF 2.0 (.gltf / .glb) loader ──────────────────────────────
+namespace detail {
+
+struct JsonVal {
+    enum Type { Null, Bool, Num, Str, Arr, Obj };
+    Type type = Null;
+    bool b = false;
+    double num = 0.0;
+    std::string str;
+    std::vector<JsonVal> arr;
+    std::unordered_map<std::string, JsonVal> obj;
+
+    const JsonVal* get(const char* key) const {
+        if (type != Obj) return nullptr;
+        auto it = obj.find(key);
+        return it == obj.end() ? nullptr : &it->second;
+    }
+    double as_num(double def = 0.0) const { return type == Num ? num : def; }
+    int as_int(int def = 0) const { return type == Num ? (int)num : def; }
+    bool as_bool(bool def = false) const { return type == Bool ? b : def; }
+    const std::string& as_str() const {
+        static const std::string empty;
+        return type == Str ? str : empty;
+    }
+};
+
+struct JsonParser {
+    const char* p = nullptr;
+    const char* end = nullptr;
+
+    void skip_ws() {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
+    }
+    bool parse_str(std::string& out) {
+        if (p >= end || *p != '"') return false;
+        ++p;
+        out.clear();
+        while (p < end) {
+            char c = *p++;
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (p >= end) return false;
+                char e = *p++;
+                switch (e) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u': {
+                        if (p + 4 > end) return false;
+                        uint32_t cp = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            char h = p[i];
+                            cp <<= 4;
+                            if (h >= '0' && h <= '9') cp |= (uint32_t)(h - '0');
+                            else if (h >= 'a' && h <= 'f') cp |= (uint32_t)(h - 'a' + 10);
+                            else if (h >= 'A' && h <= 'F') cp |= (uint32_t)(h - 'A' + 10);
+                            else return false;
+                        }
+                        p += 4;
+                        if (cp < 0x80) out.push_back((char)cp);
+                        else if (cp < 0x800) {
+                            out.push_back((char)(0xC0 | (cp >> 6)));
+                            out.push_back((char)(0x80 | (cp & 0x3F)));
+                        } else {
+                            out.push_back((char)(0xE0 | (cp >> 12)));
+                            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+                            out.push_back((char)(0x80 | (cp & 0x3F)));
+                        }
+                        break;
+                    }
+                    default: return false;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    }
+
+    bool parse_val(JsonVal& out, int depth = 0) {
+        if (depth > 64) return false;
+        skip_ws();
+        if (p >= end) return false;
+        char c = *p;
+        if (c == '"') {
+            out = JsonVal{};
+            out.type = JsonVal::Str;
+            return parse_str(out.str);
+        }
+        if (c == '{') {
+            ++p;
+            out = JsonVal{};
+            out.type = JsonVal::Obj;
+            skip_ws();
+            if (p < end && *p == '}') { ++p; return true; }
+            while (p < end) {
+                skip_ws();
+                std::string key;
+                if (!parse_str(key)) return false;
+                skip_ws();
+                if (p >= end || *p != ':') return false;
+                ++p;
+                JsonVal val;
+                if (!parse_val(val, depth + 1)) return false;
+                out.obj.emplace(std::move(key), std::move(val));
+                skip_ws();
+                if (p < end && *p == ',') { ++p; continue; }
+                if (p < end && *p == '}') { ++p; return true; }
+                return false;
+            }
+            return false;
+        }
+        if (c == '[') {
+            ++p;
+            out = JsonVal{};
+            out.type = JsonVal::Arr;
+            skip_ws();
+            if (p < end && *p == ']') { ++p; return true; }
+            while (p < end) {
+                JsonVal val;
+                if (!parse_val(val, depth + 1)) return false;
+                out.arr.push_back(std::move(val));
+                skip_ws();
+                if (p < end && *p == ',') { ++p; continue; }
+                if (p < end && *p == ']') { ++p; return true; }
+                return false;
+            }
+            return false;
+        }
+        if (c == 't' && p + 4 <= end && std::memcmp(p, "true", 4) == 0) {
+            p += 4; out = JsonVal{}; out.type = JsonVal::Bool; out.b = true; return true;
+        }
+        if (c == 'f' && p + 5 <= end && std::memcmp(p, "false", 5) == 0) {
+            p += 5; out = JsonVal{}; out.type = JsonVal::Bool; out.b = false; return true;
+        }
+        if (c == 'n' && p + 4 <= end && std::memcmp(p, "null", 4) == 0) {
+            p += 4; out = JsonVal{}; out.type = JsonVal::Null; return true;
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            char* num_end = nullptr;
+            double v = std::strtod(p, &num_end);
+            if (num_end == p || num_end > end || !std::isfinite(v)) return false;
+            p = num_end;
+            out = JsonVal{};
+            out.type = JsonVal::Num;
+            out.num = v;
+            return true;
+        }
+        return false;
+    }
+};
+
+inline bool read_file_bytes(const char* path, std::vector<uint8_t>& out) {
+    if (!path) return false;
+    File fp(fopen(path, "rb"));
+    if (!fp) return false;
+    if (fseek(fp.get(), 0, SEEK_END) != 0) return false;
+    long sz = ftell(fp.get());
+    if (sz < 0 || sz > 512L * 1024L * 1024L) return false;
+    rewind(fp.get());
+    out.resize((size_t)sz);
+    return sz == 0 || fread(out.data(), 1, out.size(), fp.get()) == out.size();
+}
+
+inline bool decode_base64(const char* s, size_t len, std::vector<uint8_t>& out) {
+    auto b64_val = [](unsigned char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    out.clear();
+    out.reserve((len * 3) / 4);
+    uint32_t buf = 0;
+    int bits = 0;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '=') break;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        int v = b64_val(c);
+        if (v < 0) return false;
+        buf = (buf << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back((uint8_t)((buf >> bits) & 0xFF));
+        }
+    }
+    return true;
+}
+
+inline bool decode_data_uri(const std::string& uri, std::vector<uint8_t>& out) {
+    if (uri.compare(0, 5, "data:") != 0) return false;
+    auto comma = uri.find(',');
+    if (comma == std::string::npos) return false;
+    if (uri.find(";base64", 5) == std::string::npos) return false;
+    return decode_base64(uri.c_str() + comma + 1, uri.size() - comma - 1, out);
+}
+
+inline Mat4 mat4_from_trs(const JsonVal& node) {
+    if (const auto* m = node.get("matrix"); m && m->type == JsonVal::Arr && m->arr.size() == 16) {
+        auto at = [&](int r, int c) { return (float)m->arr[(size_t)r * 4 + (size_t)c].as_num(); };
+        return Mat4(
+            Vec4(at(0,0), at(0,1), at(0,2), at(0,3)),
+            Vec4(at(1,0), at(1,1), at(1,2), at(1,3)),
+            Vec4(at(2,0), at(2,1), at(2,2), at(2,3)),
+            Vec4(at(3,0), at(3,1), at(3,2), at(3,3)));
+    }
+    Vec3 t(0, 0, 0), s(1, 1, 1);
+    float qx = 0, qy = 0, qz = 0, qw = 1;
+    if (const auto* tv = node.get("translation"); tv && tv->type == JsonVal::Arr && tv->arr.size() == 3)
+        t = Vec3((float)tv->arr[0].as_num(), (float)tv->arr[1].as_num(), (float)tv->arr[2].as_num());
+    if (const auto* sv = node.get("scale"); sv && sv->type == JsonVal::Arr && sv->arr.size() == 3)
+        s = Vec3((float)sv->arr[0].as_num(1.0), (float)sv->arr[1].as_num(1.0), (float)sv->arr[2].as_num(1.0));
+    if (const auto* rv = node.get("rotation"); rv && rv->type == JsonVal::Arr && rv->arr.size() == 4) {
+        qx = (float)rv->arr[0].as_num(); qy = (float)rv->arr[1].as_num();
+        qz = (float)rv->arr[2].as_num(); qw = (float)rv->arr[3].as_num(1.0);
+    }
+    const float xx = qx * qx, yy = qy * qy, zz = qz * qz;
+    const float xy = qx * qy, xz = qx * qz, yz = qy * qz;
+    const float wx = qw * qx, wy = qw * qy, wz = qw * qz;
+    return Mat4(
+        Vec4((1.0f - 2.0f * (yy + zz)) * s.x, (2.0f * (xy + wz)) * s.x, (2.0f * (xz - wy)) * s.x, 0.0f),
+        Vec4((2.0f * (xy - wz)) * s.y, (1.0f - 2.0f * (xx + zz)) * s.y, (2.0f * (yz + wx)) * s.y, 0.0f),
+        Vec4((2.0f * (xz + wy)) * s.z, (2.0f * (yz - wx)) * s.z, (1.0f - 2.0f * (xx + yy)) * s.z, 0.0f),
+        Vec4(t.x, t.y, t.z, 1.0f));
+}
+
+inline Mat4 mat4_mul(const Mat4& a, const Mat4& b) {
+    return a * b;
+}
+
+inline Vec4 mat4_mul_point(const Vec4& v, const Mat4& m) {
+    const Vec4& r0 = m.row(0), &r1 = m.row(1), &r2 = m.row(2), &r3 = m.row(3);
+    return Vec4(
+        v.x * r0.x + v.y * r1.x + v.z * r2.x + r3.x,
+        v.x * r0.y + v.y * r1.y + v.z * r2.y + r3.y,
+        v.x * r0.z + v.y * r1.z + v.z * r2.z + r3.z,
+        1.0f);
+}
+
+inline Vec4 mat4_mul_vec(const Vec4& v, const Mat4& m) {
+    const Vec4& r0 = m.row(0), &r1 = m.row(1), &r2 = m.row(2);
+    return Vec4(
+        v.x * r0.x + v.y * r1.x + v.z * r2.x,
+        v.x * r0.y + v.y * r1.y + v.z * r2.y,
+        v.x * r0.z + v.y * r1.z + v.z * r2.z,
+        0.0f);
+}
+
+inline float mat4_det3(const Mat4& m) {
+    const Vec4& r0 = m.row(0), &r1 = m.row(1), &r2 = m.row(2);
+    return r0.x * (r1.y * r2.z - r1.z * r2.y)
+         - r0.y * (r1.x * r2.z - r1.z * r2.x)
+         + r0.z * (r1.x * r2.y - r1.y * r2.x);
+}
+
+} // namespace detail
+
+std::vector<Mesh>
+Mesh::LoadGLTF(const char* path) {
+    std::vector<Mesh> result;
+    std::vector<uint8_t> file_bytes;
+    if (!detail::read_file_bytes(path, file_bytes) || file_bytes.empty()) return result;
+
+    const char* json_ptr = (const char*)file_bytes.data();
+    size_t json_len = file_bytes.size();
+    std::vector<uint8_t> glb_bin;
+    bool is_glb = false;
+
+    if (file_bytes.size() >= 12 && detail::read_u32_le(file_bytes.data()) == 0x46546C67u) {
+        is_glb = true;
+        uint32_t version = detail::read_u32_le(file_bytes.data() + 4);
+        uint32_t total_len = detail::read_u32_le(file_bytes.data() + 8);
+        if (version != 2 || total_len > file_bytes.size()) return result;
+        size_t pos = 12;
+        bool found_json = false;
+        while (pos + 8 <= total_len) {
+            uint32_t clen = detail::read_u32_le(file_bytes.data() + pos);
+            uint32_t ctype = detail::read_u32_le(file_bytes.data() + pos + 4);
+            pos += 8;
+            if (pos + clen > total_len) return result;
+            if (ctype == 0x4E4F534Au && !found_json) {
+                json_ptr = (const char*)(file_bytes.data() + pos);
+                json_len = clen;
+                found_json = true;
+            } else if (ctype == 0x004E4942u && glb_bin.empty()) {
+                glb_bin.assign(file_bytes.data() + pos, file_bytes.data() + pos + clen);
+            }
+            pos += clen;
+        }
+        if (!found_json) return result;
+    }
+
+    detail::JsonParser jp{ json_ptr, json_ptr + json_len };
+    detail::JsonVal root;
+    if (!jp.parse_val(root) || root.type != detail::JsonVal::Obj) return result;
+
+    std::string base = obj_dir(path);
+
+    // Load buffers
+    std::vector<std::vector<uint8_t>> buffers;
+    if (const auto* bufs = root.get("buffers"); bufs && bufs->type == detail::JsonVal::Arr) {
+        for (size_t i = 0; i < bufs->arr.size(); ++i) {
+            std::vector<uint8_t> bdata;
+            const auto* uri_v = bufs->arr[i].get("uri");
+            if (!uri_v || uri_v->type != detail::JsonVal::Str) {
+                if (is_glb && i == 0) bdata = glb_bin;
+            } else if (!detail::decode_data_uri(uri_v->as_str(), bdata)) {
+                detail::read_file_bytes((base + uri_v->as_str()).c_str(), bdata);
+            }
+            buffers.push_back(std::move(bdata));
+        }
+    }
+
+    auto read_accessor = [&](int acc_idx, std::vector<float>& f_out, std::vector<uint32_t>& u_out,
+                             int& num_comp, int& count) -> bool {
+        const auto* accs = root.get("accessors");
+        const auto* bvs = root.get("bufferViews");
+        if (!accs || accs->type != detail::JsonVal::Arr || acc_idx < 0 || (size_t)acc_idx >= accs->arr.size())
+            return false;
+        const auto& acc = accs->arr[(size_t)acc_idx];
+        const auto* bv_v = acc.get("bufferView");
+        if (!bv_v || !bvs || bvs->type != detail::JsonVal::Arr) return false;
+        int bv_idx = bv_v->as_int(-1);
+        if (bv_idx < 0 || (size_t)bv_idx >= bvs->arr.size()) return false;
+        const auto& bv = bvs->arr[(size_t)bv_idx];
+        int buf_idx = bv.get("buffer") ? bv.get("buffer")->as_int(-1) : -1;
+        if (buf_idx < 0 || (size_t)buf_idx >= buffers.size()) return false;
+        const auto& buf = buffers[(size_t)buf_idx];
+
+        const std::string& tstr = acc.get("type") ? acc.get("type")->as_str() : "";
+        if (tstr == "SCALAR") num_comp = 1;
+        else if (tstr == "VEC2") num_comp = 2;
+        else if (tstr == "VEC3") num_comp = 3;
+        else if (tstr == "VEC4") num_comp = 4;
+        else return false;
+
+        count = acc.get("count") ? acc.get("count")->as_int(0) : 0;
+        int comp_type = acc.get("componentType") ? acc.get("componentType")->as_int(0) : 0;
+        bool normalized = acc.get("normalized") ? acc.get("normalized")->as_bool(false) : false;
+        if (count <= 0) return false;
+
+        int comp_size = 0;
+        if (comp_type == 5120 || comp_type == 5121) comp_size = 1;
+        else if (comp_type == 5122 || comp_type == 5123) comp_size = 2;
+        else if (comp_type == 5125 || comp_type == 5126) comp_size = 4;
+        else return false;
+
+        size_t bv_off = (size_t)std::max(0, bv.get("byteOffset") ? bv.get("byteOffset")->as_int(0) : 0);
+        size_t acc_off = (size_t)std::max(0, acc.get("byteOffset") ? acc.get("byteOffset")->as_int(0) : 0);
+        size_t stride = (size_t)std::max(0, bv.get("byteStride") ? bv.get("byteStride")->as_int(0) : 0);
+        if (stride == 0) stride = (size_t)num_comp * (size_t)comp_size;
+        size_t start = bv_off + acc_off;
+        if (start + (size_t)(count - 1) * stride + (size_t)num_comp * (size_t)comp_size > buf.size())
+            return false;
+
+        f_out.resize((size_t)count * (size_t)num_comp);
+        u_out.resize((size_t)count * (size_t)num_comp);
+        for (int i = 0; i < count; ++i) {
+            const uint8_t* elem = buf.data() + start + (size_t)i * stride;
+            for (int c = 0; c < num_comp; ++c) {
+                const uint8_t* cp = elem + (size_t)c * (size_t)comp_size;
+                double fv = 0.0;
+                uint32_t uv = 0;
+                if (comp_type == 5126) {
+                    float f = 0.0f;
+                    std::memcpy(&f, cp, 4);
+                    fv = f; uv = (uint32_t)std::max(0.0f, f);
+                } else if (comp_type == 5125) {
+                    uv = detail::read_u32_le(cp); fv = (double)uv;
+                } else if (comp_type == 5123) {
+                    uv = detail::read_u16_le(cp);
+                    fv = normalized ? ((double)uv / 65535.0) : (double)uv;
+                } else if (comp_type == 5121) {
+                    uv = cp[0];
+                    fv = normalized ? ((double)uv / 255.0) : (double)uv;
+                } else if (comp_type == 5122) {
+                    int16_t sv = (int16_t)detail::read_u16_le(cp);
+                    fv = normalized ? std::max(-1.0, (double)sv / 32767.0) : (double)sv;
+                    uv = (uint32_t)std::max(0, (int)sv);
+                } else if (comp_type == 5120) {
+                    int8_t sv = (int8_t)cp[0];
+                    fv = normalized ? std::max(-1.0, (double)sv / 127.0) : (double)sv;
+                    uv = (uint32_t)std::max(0, (int)sv);
+                }
+                size_t idx = (size_t)i * (size_t)num_comp + (size_t)c;
+                f_out[idx] = (float)fv;
+                u_out[idx] = uv;
+            }
+        }
+        return true;
+    };
+
+    // Load images & textures
+    std::vector<std::shared_ptr<Texture>> images;
+    if (const auto* imgs = root.get("images"); imgs && imgs->type == detail::JsonVal::Arr) {
+        for (const auto& img : imgs->arr) {
+            std::shared_ptr<Texture> tex;
+            if (const auto* uri_v = img.get("uri"); uri_v && uri_v->type == detail::JsonVal::Str) {
+                std::vector<uint8_t> dec;
+                if (detail::decode_data_uri(uri_v->as_str(), dec))
+                    tex = Texture::LoadFromMemory(dec.data(), dec.size());
+                else
+                    tex = Texture::Load((base + uri_v->as_str()).c_str());
+            } else if (const auto* bv_v = img.get("bufferView")) {
+                const auto* bvs = root.get("bufferViews");
+                int bv_idx = bv_v->as_int(-1);
+                if (bvs && bvs->type == detail::JsonVal::Arr && bv_idx >= 0 && (size_t)bv_idx < bvs->arr.size()) {
+                    const auto& bv = bvs->arr[(size_t)bv_idx];
+                    int buf_idx = bv.get("buffer") ? bv.get("buffer")->as_int(-1) : -1;
+                    size_t off = (size_t)std::max(0, bv.get("byteOffset") ? bv.get("byteOffset")->as_int(0) : 0);
+                    size_t len = (size_t)std::max(0, bv.get("byteLength") ? bv.get("byteLength")->as_int(0) : 0);
+                    if (buf_idx >= 0 && (size_t)buf_idx < buffers.size() && off + len <= buffers[(size_t)buf_idx].size())
+                        tex = Texture::LoadFromMemory(buffers[(size_t)buf_idx].data() + off, len);
+                }
+            }
+            images.push_back(std::move(tex));
+        }
+    }
+
+    auto resolve_texture = [&](const detail::JsonVal* tex_info) -> std::shared_ptr<Texture> {
+        if (!tex_info || tex_info->type != detail::JsonVal::Obj) return nullptr;
+        const auto* idx_v = tex_info->get("index");
+        const auto* texs = root.get("textures");
+        if (!idx_v || !texs || texs->type != detail::JsonVal::Arr) return nullptr;
+        int tid = idx_v->as_int(-1);
+        if (tid < 0 || (size_t)tid >= texs->arr.size()) return nullptr;
+        const auto* src_v = texs->arr[(size_t)tid].get("source");
+        if (!src_v) return nullptr;
+        int img_id = src_v->as_int(-1);
+        if (img_id < 0 || (size_t)img_id >= images.size()) return nullptr;
+        return images[(size_t)img_id];
+    };
+
+    auto emit_primitive = [&](const detail::JsonVal& prim, const Mat4& world_mat) {
+        int mode = prim.get("mode") ? prim.get("mode")->as_int(4) : 4;
+        if (mode != 4) return; // TRIANGLES only
+        const auto* attrs = prim.get("attributes");
+        if (!attrs || attrs->type != detail::JsonVal::Obj) return;
+        const auto* pos_acc = attrs->get("POSITION");
+        if (!pos_acc) return;
+
+        std::vector<float> pos_f, nrm_f, uv_f, tan_f, col_f;
+        std::vector<uint32_t> tmp_u, idx_u;
+        int nc = 0, vcount = 0;
+        if (!read_accessor(pos_acc->as_int(-1), pos_f, tmp_u, nc, vcount) || nc != 3) return;
+
+        bool has_nrm = false, has_uv = false, has_tan = false, has_col = false;
+        int n_c = 0, n_cnt = 0;
+        if (const auto* a = attrs->get("NORMAL"))
+            has_nrm = read_accessor(a->as_int(-1), nrm_f, tmp_u, n_c, n_cnt) && n_c == 3 && n_cnt == vcount;
+        if (const auto* a = attrs->get("TEXCOORD_0"))
+            has_uv = read_accessor(a->as_int(-1), uv_f, tmp_u, n_c, n_cnt) && n_c == 2 && n_cnt == vcount;
+        if (const auto* a = attrs->get("TANGENT"))
+            has_tan = read_accessor(a->as_int(-1), tan_f, tmp_u, n_c, n_cnt) && n_c == 4 && n_cnt == vcount;
+        if (const auto* a = attrs->get("COLOR_0"))
+            has_col = read_accessor(a->as_int(-1), col_f, tmp_u, n_c, n_cnt) && (n_c == 3 || n_c == 4) && n_cnt == vcount;
+
+        std::vector<uint32_t> raw_indices;
+        if (const auto* idx_acc = prim.get("indices")) {
+            std::vector<float> dummy_f;
+            int ic = 0, icnt = 0;
+            if (!read_accessor(idx_acc->as_int(-1), dummy_f, raw_indices, ic, icnt) || ic != 1) return;
+        } else {
+            raw_indices.resize((size_t)vcount);
+            for (int i = 0; i < vcount; ++i) raw_indices[(size_t)i] = (uint32_t)i;
+        }
+
+        Mesh mesh;
+        const bool flip_winding = detail::mat4_det3(world_mat) >= 0.0f;
+        mesh.vertices.resize((size_t)vcount);
+        for (int i = 0; i < vcount; ++i) {
+            Vec4 p(pos_f[(size_t)i * 3 + 0], pos_f[(size_t)i * 3 + 1], pos_f[(size_t)i * 3 + 2], 1.0f);
+            mesh.vertices[(size_t)i] = detail::mat4_mul_point(p, world_mat);
+        }
+        if (has_nrm) {
+            mesh.normals.resize((size_t)vcount);
+            for (int i = 0; i < vcount; ++i) {
+                Vec4 n(nrm_f[(size_t)i * 3 + 0], nrm_f[(size_t)i * 3 + 1], nrm_f[(size_t)i * 3 + 2], 0.0f);
+                n = detail::mat4_mul_vec(n, world_mat);
+                n.normalize();
+                mesh.normals[(size_t)i] = n;
+            }
+        }
+        if (has_uv) {
+            mesh.uvs.resize((size_t)vcount);
+            for (int i = 0; i < vcount; ++i)
+                mesh.uvs[(size_t)i] = Vec2f{ uv_f[(size_t)i * 2 + 0], uv_f[(size_t)i * 2 + 1] };
+        }
+        if (has_tan) {
+            mesh.tangents.resize((size_t)vcount);
+            for (int i = 0; i < vcount; ++i) {
+                Vec4 t(tan_f[(size_t)i * 4 + 0], tan_f[(size_t)i * 4 + 1], tan_f[(size_t)i * 4 + 2], 0.0f);
+                t = detail::mat4_mul_vec(t, world_mat);
+                t.normalize();
+                t.w = tan_f[(size_t)i * 4 + 3];
+                mesh.tangents[(size_t)i] = t;
+            }
+        }
+
+        mesh.indices.reserve(raw_indices.size());
+        for (size_t i = 0; i + 2 < raw_indices.size(); i += 3) {
+            uint32_t i0 = raw_indices[i], i1 = raw_indices[i + 1], i2 = raw_indices[i + 2];
+            if (i0 >= (uint32_t)vcount || i1 >= (uint32_t)vcount || i2 >= (uint32_t)vcount) continue;
+            mesh.indices.push_back((int)i0);
+            if (flip_winding) {
+                mesh.indices.push_back((int)i2);
+                mesh.indices.push_back((int)i1);
+            } else {
+                mesh.indices.push_back((int)i1);
+                mesh.indices.push_back((int)i2);
+            }
+        }
+        if (mesh.indices.empty()) return;
+
+        Vec3 base_rgb(255, 255, 255);
+        mesh.material = Material::PBR(0.0f, 1.0f, 1.0f);
+        if (const auto* mat_v = prim.get("material")) {
+            const auto* mats = root.get("materials");
+            int mid = mat_v->as_int(-1);
+            if (mats && mats->type == detail::JsonVal::Arr && mid >= 0 && (size_t)mid < mats->arr.size()) {
+                const auto& m = mats->arr[(size_t)mid];
+                if (const auto* pbr = m.get("pbrMetallicRoughness")) {
+                    if (const auto* bcf = pbr->get("baseColorFactor"); bcf && bcf->type == detail::JsonVal::Arr && bcf->arr.size() >= 3) {
+                        auto lin_to_srgb = [](double lin) -> float {
+                            lin = std::clamp(lin, 0.0, 1.0);
+                            double s = (lin <= 0.0031308) ? (lin * 12.92) : (1.055 * std::pow(lin, 1.0 / 2.4) - 0.055);
+                            return (float)(s * 255.0);
+                        };
+                        base_rgb = Vec3(lin_to_srgb(bcf->arr[0].as_num(1.0)),
+                                        lin_to_srgb(bcf->arr[1].as_num(1.0)),
+                                        lin_to_srgb(bcf->arr[2].as_num(1.0)));
+                    }
+                    if (const auto* mf = pbr->get("metallicFactor"))
+                        mesh.material.metallic = std::clamp((float)mf->as_num(1.0), 0.0f, 1.0f);
+                    if (const auto* rf = pbr->get("roughnessFactor"))
+                        mesh.material.roughness = std::clamp((float)rf->as_num(1.0), 0.045f, 1.0f);
+                    mesh.texture = resolve_texture(pbr->get("baseColorTexture"));
+                    mesh.metallic_roughness_map = resolve_texture(pbr->get("metallicRoughnessTexture"));
+                }
+                if (const auto* nt = m.get("normalTexture")) {
+                    mesh.normal_map = resolve_texture(nt);
+                    if (const auto* sc = nt->get("scale"))
+                        mesh.material.normal_scale = (float)sc->as_num(1.0);
+                }
+                if (const auto* ot = m.get("occlusionTexture")) {
+                    mesh.ao_map = resolve_texture(ot);
+                    if (const auto* st = ot->get("strength"))
+                        mesh.material.ao = std::clamp((float)st->as_num(1.0), 0.0f, 1.0f);
+                }
+                mesh.emissive_map = resolve_texture(m.get("emissiveTexture"));
+                if (const auto* ef = m.get("emissiveFactor"); ef && ef->type == detail::JsonVal::Arr && ef->arr.size() >= 3) {
+                    mesh.material.emissive_r = std::max(0.0f, (float)ef->arr[0].as_num());
+                    mesh.material.emissive_g = std::max(0.0f, (float)ef->arr[1].as_num());
+                    mesh.material.emissive_b = std::max(0.0f, (float)ef->arr[2].as_num());
+                    if (mesh.material.emissive_r > 0.0f || mesh.material.emissive_g > 0.0f ||
+                        mesh.material.emissive_b > 0.0f || mesh.emissive_map)
+                        mesh.material.emissive_strength = 1.0f;
+                }
+                if (mesh.texture && m.get("alphaMode") && m.get("alphaMode")->as_str() == "MASK") {
+                    if (const auto* ac = m.get("alphaCutoff"))
+                        mesh.texture->alpha_cutoff = std::clamp((float)ac->as_num(0.5), 0.0f, 1.0f);
+                }
+            }
+        }
+
+        if (has_col) {
+            mesh.colors.resize(mesh.indices.size(), base_rgb);
+            for (size_t i = 0; i < mesh.indices.size(); ++i) {
+                int vi = mesh.indices[i];
+                int stride_c = n_cnt == vcount ? (int)(col_f.size() / (size_t)vcount) : 3;
+                mesh.colors[i] = Vec3(col_f[(size_t)vi * stride_c + 0] * 255.0f,
+                                      col_f[(size_t)vi * stride_c + 1] * 255.0f,
+                                      col_f[(size_t)vi * stride_c + 2] * 255.0f);
+            }
+        } else {
+            mesh.colors.assign(mesh.indices.size(), base_rgb);
+        }
+
+        if (!has_nrm) mesh.compute_smooth_normals();
+        if (mesh.normal_map && !has_tan) mesh.compute_tangents();
+
+        Vec4 c(0, 0, 0, 0);
+        for (const auto& v : mesh.vertices) c = c + v;
+        if (!mesh.vertices.empty()) c = c * (1.0f / (float)mesh.vertices.size());
+        c.w = 1.0f;
+        mesh.center = c;
+        float r = 0.0f;
+        for (const auto& v : mesh.vertices) {
+            float dx = v.x - c.x, dy = v.y - c.y, dz = v.z - c.z;
+            float d = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (d > r) r = d;
+        }
+        mesh.bounding_radius = r;
+        result.push_back(std::move(mesh));
+    };
+
+    const auto* nodes = root.get("nodes");
+    const auto* meshes_json = root.get("meshes");
+    auto traverse_node = [&](auto& self, int node_idx, const Mat4& parent_mat, int depth) -> void {
+        if (depth > 64 || !nodes || nodes->type != detail::JsonVal::Arr ||
+            node_idx < 0 || (size_t)node_idx >= nodes->arr.size()) return;
+        const auto& node = nodes->arr[(size_t)node_idx];
+        Mat4 world = detail::mat4_mul(detail::mat4_from_trs(node), parent_mat);
+        if (const auto* mid_v = node.get("mesh"); mid_v && meshes_json && meshes_json->type == detail::JsonVal::Arr) {
+            int mid = mid_v->as_int(-1);
+            if (mid >= 0 && (size_t)mid < meshes_json->arr.size()) {
+                if (const auto* prims = meshes_json->arr[(size_t)mid].get("primitives"); prims && prims->type == detail::JsonVal::Arr) {
+                    for (const auto& prim : prims->arr) emit_primitive(prim, world);
+                }
+            }
+        }
+        if (const auto* kids = node.get("children"); kids && kids->type == detail::JsonVal::Arr) {
+            for (const auto& k : kids->arr) self(self, k.as_int(-1), world, depth + 1);
+        }
+    };
+
+    Mat4 ident;
+
+    const auto* scenes = root.get("scenes");
+    int scene_idx = root.get("scene") ? root.get("scene")->as_int(0) : 0;
+    if (scenes && scenes->type == detail::JsonVal::Arr && scene_idx >= 0 && (size_t)scene_idx < scenes->arr.size()) {
+        if (const auto* rnodes = scenes->arr[(size_t)scene_idx].get("nodes"); rnodes && rnodes->type == detail::JsonVal::Arr) {
+            for (const auto& rn : rnodes->arr) traverse_node(traverse_node, rn.as_int(-1), ident, 0);
+        }
+    } else if (meshes_json && meshes_json->type == detail::JsonVal::Arr) {
+        for (const auto& m : meshes_json->arr) {
+            if (const auto* prims = m.get("primitives"); prims && prims->type == detail::JsonVal::Arr)
+                for (const auto& prim : prims->arr) emit_primitive(prim, ident);
+        }
+    }
+    return result;
+}
 int Screen::fps = 0;
 double Screen::fps_min = 1e9;
 double Screen::fps_max = 0;
@@ -4047,7 +5788,14 @@ Screen::init() {
 }
 void
 Screen::update() {
-    platform::console_get_size(width, height);
+    if (protocol == TerminalProtocol::Ansi)
+        platform::console_get_size(width, height, 2, 2);
+    else if (protocol == TerminalProtocol::AnsiHalf)
+        platform::console_get_size(width, height, 1, 2);
+    else if (protocol == TerminalProtocol::AnsiFull)
+        platform::console_get_size(width, height, 1, 1);
+    else
+        platform::console_get_pixel_size(width, height);
 }
 
 void
@@ -4240,18 +5988,21 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
                std::abs(int((a >> 8) & 255) - int((b >> 8) & 255)) <= limit &&
                std::abs(int(a & 255) - int(b & 255)) <= limit;
     };
-    auto emit_solid = [&](Color c, int run) {
+    auto emit_solid_raw = [&](Color c, int run, Color& emitted_fg, Color& emitted_bg, uint8_t& emitted_mask) {
         if (last_bg == c || (tolerance && near_color(c, last_bg, tolerance))) {
             write_spans_raw(dst, run);
+            emitted_fg = 0u; emitted_bg = last_bg; emitted_mask = 0;
         } else if (run <= 4 && (last_fg == c || (tolerance && near_color(c, last_fg, tolerance)))) {
             // A short run of full blocks costs less than an SGR background change.
             for (int i = 0; i < run; ++i) {
                 std::memcpy(dst, kQuadGlyphs[15], 4);
                 dst += 3;
             }
+            emitted_fg = last_fg; emitted_bg = 0u; emitted_mask = 15;
         } else {
             emit_bg(c);
             write_spans_raw(dst, run);
+            emitted_fg = 0u; emitted_bg = c; emitted_mask = 0;
         }
     };
     auto pack_avg = [](int sr, int sg, int sb, int cnt) -> Color {
@@ -4264,102 +6015,27 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
                ((Color)((sg * 21846) >> 16) << 8) |
                (Color)((sb * 21846) >> 16);
     };
-    auto emit_quad = [&](Color c0, Color c1, Color c2, Color c3) {
-        const Color cs[4] = { c0, c1, c2, c3 };
-        Color fg = c0, bg = c0;
-        bool has_second = false;
-        bool two_colors = true;
-        int mask = 1;
-        for (int k = 1; k < 4; ++k) {
-            if (cs[k] == fg) {
-                mask |= (1 << k);
-            } else if (!has_second) {
-                bg = cs[k];
-                has_second = true;
-            } else if (cs[k] != bg) {
-                two_colors = false;
-                break;
-            }
-        }
-        if (!two_colors) {
-            const int r[4] = { (int)((c0 >> 16) & 0xFF), (int)((c1 >> 16) & 0xFF), (int)((c2 >> 16) & 0xFF), (int)((c3 >> 16) & 0xFF) };
-            const int g[4] = { (int)((c0 >> 8) & 0xFF), (int)((c1 >> 8) & 0xFF), (int)((c2 >> 8) & 0xFF), (int)((c3 >> 8) & 0xFF) };
-            const int b[4] = { (int)(c0 & 0xFF), (int)(c1 & 0xFF), (int)(c2 & 0xFF), (int)(c3 & 0xFF) };
-            auto d2 = [&](int i, int j) -> int {
-                const int dr = r[i] - r[j], dg = g[i] - g[j], db = b[i] - b[j];
-                return dr * dr + dg * dg + db * db;
-            };
-            int dist[4][4];
-            dist[0][0] = dist[1][1] = dist[2][2] = dist[3][3] = 0;
-            dist[0][1] = dist[1][0] = d2(0, 1);
-            dist[0][2] = dist[2][0] = d2(0, 2);
-            dist[0][3] = dist[3][0] = d2(0, 3);
-            dist[1][2] = dist[2][1] = d2(1, 2);
-            dist[1][3] = dist[3][1] = d2(1, 3);
-            dist[2][3] = dist[3][2] = d2(2, 3);
-
-            int best_d = dist[0][1], ia = 0, ib = 1;
-            if (dist[0][2] > best_d) { best_d = dist[0][2]; ia = 0; ib = 2; }
-            if (dist[0][3] > best_d) { best_d = dist[0][3]; ia = 0; ib = 3; }
-            if (dist[1][2] > best_d) { best_d = dist[1][2]; ia = 1; ib = 2; }
-            if (dist[1][3] > best_d) { best_d = dist[1][3]; ia = 1; ib = 3; }
-            if (dist[2][3] > best_d) { best_d = dist[2][3]; ia = 2; ib = 3; }
-
-            int fr = r[ia], fg_c = g[ia], fb = b[ia], fc = 1;
-            int br = r[ib], bg_c = g[ib], bb = b[ib], bc = 1;
-            mask = (1 << ia);
-            for (int k = 0; k < 4; ++k) {
-                if (k == ia || k == ib)
-                    continue;
-                if (dist[k][ia] <= dist[k][ib]) {
-                    mask |= (1 << k);
-                    fr += r[k]; fg_c += g[k]; fb += b[k]; ++fc;
-                } else {
-                    br += r[k]; bg_c += g[k]; bb += b[k]; ++bc;
-                }
-            }
-            fg = pack_avg(fr, fg_c, fb, fc);
-            bg = pack_avg(br, bg_c, bb, bc);
-        }
-        if (fg == bg || mask == 0 || mask == 15) {
-            emit_solid(mask ? fg : bg, 1);
-            return;
-        }
-        // Only reuse actual terminal colors. Never chain approximations or change RGB buffers.
-        if (tolerance) {
-            if (near_color(fg, bg, tolerance)) {
-                if (near_color(fg, last_bg, tolerance) && near_color(bg, last_bg, tolerance)) { *dst++ = ' '; return; }
-                emit_bg(fg); *dst++ = ' '; return;
-            }
-            const bool keep_fg = near_color(fg, last_fg, tolerance);
-            const bool keep_bg = near_color(bg, last_bg, tolerance);
-            const bool flip_fg = near_color(fg, last_bg, tolerance);
-            const bool flip_bg = near_color(bg, last_fg, tolerance);
-            if (flip_fg + flip_bg > keep_fg + keep_bg) {
-                std::swap(fg, bg); mask ^= 15;
-                if (flip_bg) fg = last_fg;
-                if (flip_fg) bg = last_bg;
-            } else {
-                if (keep_fg) fg = last_fg;
-                if (keep_bg) bg = last_bg;
-            }
-        } else if ((bg == last_fg) + (fg == last_bg) > (fg == last_fg) + (bg == last_bg)) {
-            std::swap(fg, bg); mask ^= 15;
-        }
-        emit_fg_bg(fg, bg);
-        std::memcpy(dst, kQuadGlyphs[mask], 4);
-        dst += 3;
+    const bool use_cell_cache = (prev_cells.size() == (size_t)cols * (size_t)(height / 2));
+    auto cell_is_solid = [](const EncodedCell& e) { return e.mask == 0 || e.mask == 15; };
+    auto cell_solid_color = [](const EncodedCell& e) { return e.mask == 0 ? e.bg : e.fg; };
+    auto cell_matches = [&](const EncodedCell& a, const EncodedCell& b) {
+        if (b.mask == 255) return false;
+        if (cell_is_solid(a) && cell_is_solid(b))
+            return cell_solid_color(a) == cell_solid_color(b);
+        return a.mask == b.mask && a.fg == b.fg && a.bg == b.bg;
     };
 
+    const bool resharpen = !full && (adaptive_encode_level < prev_encode_level);
     // A mask covers 32 console cells. Compute it once even when most of the row
     // changes, instead of probing the same vector again after each emitted glyph.
     for (int y = y_start; y < y_end; ++y) {
         const size_t offset = (size_t)(2 * y) * w;
+        const size_t row_cell_off = (size_t)y * (size_t)cols;
         const Color* top = buffer.data() + offset;
         const Color* bottom = top + w;
         Color* old_top = prev_buffer.size() == buffer.size() ? prev_buffer.data() + offset : nullptr;
         Color* old_bottom = old_top ? old_top + w : nullptr;
-        if (!full && std::memcmp(top, old_top, (size_t)w * 2 * sizeof(Color)) == 0) continue;
+        if (!full && !resharpen && std::memcmp(top, old_top, (size_t)w * 2 * sizeof(Color)) == 0) continue;
         int cursor = -1;
         auto position = [&](int col) {
             if (cursor == col) return;
@@ -4373,6 +6049,179 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
                 if (skip != 1) write_uint_raw(dst, skip);
                 *dst++ = 'C';
             }
+            cursor = col;
+        };
+        auto emit_solid_cells = [&](Color c, int col_begin, int run) {
+            if (full || !use_cell_cache) {
+                position(col_begin);
+                Color efg = 0, ebg = 0; uint8_t emask = 0;
+                emit_solid_raw(c, run, efg, ebg, emask);
+                cursor = col_begin + run;
+                if (use_cell_cache) {
+                    EncodedCell ec{ efg, ebg, emask };
+                    for (int k = 0; k < run; ++k) prev_cells[row_cell_off + (size_t)(col_begin + k)] = ec;
+                }
+                return;
+            }
+            int k = 0;
+            while (k < run) {
+                while (k < run) {
+                    const EncodedCell& pc = prev_cells[row_cell_off + (size_t)(col_begin + k)];
+                    if (pc.mask != 255 && cell_is_solid(pc) && cell_solid_color(pc) == c) { ++k; continue; }
+                    break;
+                }
+                if (k >= run) break;
+                int sub_b = k;
+                while (k < run) {
+                    const EncodedCell& pc = prev_cells[row_cell_off + (size_t)(col_begin + k)];
+                    if (pc.mask != 255 && cell_is_solid(pc) && cell_solid_color(pc) == c) break;
+                    ++k;
+                }
+                int sub_run = k - sub_b;
+                position(col_begin + sub_b);
+                Color efg = 0, ebg = 0; uint8_t emask = 0;
+                emit_solid_raw(c, sub_run, efg, ebg, emask);
+                cursor = col_begin + k;
+                EncodedCell ec{ efg, ebg, emask };
+                for (int j = sub_b; j < k; ++j) prev_cells[row_cell_off + (size_t)(col_begin + j)] = ec;
+            }
+        };
+        auto emit_quad = [&](int col, Color c0, Color c1, Color c2, Color c3) {
+            if (adaptive_encode_level >= 2) {
+                const int ar = (int)((c0 >> 16) & 0xFF) + (int)((c1 >> 16) & 0xFF) + (int)((c2 >> 16) & 0xFF) + (int)((c3 >> 16) & 0xFF);
+                const int ag = (int)((c0 >> 8) & 0xFF) + (int)((c1 >> 8) & 0xFF) + (int)((c2 >> 8) & 0xFF) + (int)((c3 >> 8) & 0xFF);
+                const int ab = (int)(c0 & 0xFF) + (int)(c1 & 0xFF) + (int)(c2 & 0xFF) + (int)(c3 & 0xFF);
+                const Color avg4 = ((Color)(ar >> 2) << 16) | ((Color)(ag >> 2) << 8) | (Color)(ab >> 2);
+                emit_solid_cells(avg4, col, 1);
+                return;
+            }
+            if (adaptive_encode_level == 1) {
+                Color fg = pack_avg((int)((c0 >> 16) & 0xFF) + (int)((c1 >> 16) & 0xFF),
+                                    (int)((c0 >> 8) & 0xFF) + (int)((c1 >> 8) & 0xFF),
+                                    (int)(c0 & 0xFF) + (int)(c1 & 0xFF), 2);
+                Color bg = pack_avg((int)((c2 >> 16) & 0xFF) + (int)((c3 >> 16) & 0xFF),
+                                    (int)((c2 >> 8) & 0xFF) + (int)((c3 >> 8) & 0xFF),
+                                    (int)(c2 & 0xFF) + (int)(c3 & 0xFF), 2);
+                int mask = 3; // 0011: top two pixels (▀)
+                if (fg == bg || (tolerance && near_color(fg, bg, tolerance))) {
+                    emit_solid_cells(fg, col, 1);
+                    return;
+                }
+                if (tolerance) {
+                    const bool keep_fg = near_color(fg, last_fg, tolerance);
+                    const bool keep_bg = near_color(bg, last_bg, tolerance);
+                    const bool flip_fg = near_color(fg, last_bg, tolerance);
+                    const bool flip_bg = near_color(bg, last_fg, tolerance);
+                    if (flip_fg + flip_bg > keep_fg + keep_bg) {
+                        std::swap(fg, bg); mask ^= 15;
+                        if (flip_bg) fg = last_fg;
+                        if (flip_fg) bg = last_bg;
+                    } else {
+                        if (keep_fg) fg = last_fg;
+                        if (keep_bg) bg = last_bg;
+                    }
+                } else if ((bg == last_fg) + (fg == last_bg) > (fg == last_fg) + (bg == last_bg)) {
+                    std::swap(fg, bg); mask ^= 15;
+                }
+                EncodedCell target{ fg, bg, (uint8_t)mask };
+                if (!full && use_cell_cache && cell_matches(target, prev_cells[row_cell_off + (size_t)col]))
+                    return;
+                position(col);
+                emit_fg_bg(fg, bg);
+                std::memcpy(dst, kQuadGlyphs[mask], 4);
+                dst += 3;
+                cursor = col + 1;
+                if (use_cell_cache) prev_cells[row_cell_off + (size_t)col] = target;
+                return;
+            }
+            const Color cs[4] = { c0, c1, c2, c3 };
+            Color fg = c0, bg = c0;
+            bool has_second = false;
+            bool two_colors = true;
+            int mask = 1;
+            for (int k = 1; k < 4; ++k) {
+                if (cs[k] == fg) {
+                    mask |= (1 << k);
+                } else if (!has_second) {
+                    bg = cs[k];
+                    has_second = true;
+                } else if (cs[k] != bg) {
+                    two_colors = false;
+                    break;
+                }
+            }
+            if (!two_colors) {
+                const int r[4] = { (int)((c0 >> 16) & 0xFF), (int)((c1 >> 16) & 0xFF), (int)((c2 >> 16) & 0xFF), (int)((c3 >> 16) & 0xFF) };
+                const int g[4] = { (int)((c0 >> 8) & 0xFF), (int)((c1 >> 8) & 0xFF), (int)((c2 >> 8) & 0xFF), (int)((c3 >> 8) & 0xFF) };
+                const int b[4] = { (int)(c0 & 0xFF), (int)(c1 & 0xFF), (int)(c2 & 0xFF), (int)(c3 & 0xFF) };
+                auto d2 = [&](int i, int j) -> int {
+                    const int dr = r[i] - r[j], dg = g[i] - g[j], db = b[i] - b[j];
+                    return dr * dr + dg * dg + db * db;
+                };
+                int dist[4][4];
+                dist[0][0] = dist[1][1] = dist[2][2] = dist[3][3] = 0;
+                dist[0][1] = dist[1][0] = d2(0, 1);
+                dist[0][2] = dist[2][0] = d2(0, 2);
+                dist[0][3] = dist[3][0] = d2(0, 3);
+                dist[1][2] = dist[2][1] = d2(1, 2);
+                dist[1][3] = dist[3][1] = d2(1, 3);
+                dist[2][3] = dist[3][2] = d2(2, 3);
+
+                int best_d = dist[0][1], ia = 0, ib = 1;
+                if (dist[0][2] > best_d) { best_d = dist[0][2]; ia = 0; ib = 2; }
+                if (dist[0][3] > best_d) { best_d = dist[0][3]; ia = 0; ib = 3; }
+                if (dist[1][2] > best_d) { best_d = dist[1][2]; ia = 1; ib = 2; }
+                if (dist[1][3] > best_d) { best_d = dist[1][3]; ia = 1; ib = 3; }
+                if (dist[2][3] > best_d) { best_d = dist[2][3]; ia = 2; ib = 3; }
+
+                int fr = r[ia], fg_c = g[ia], fb = b[ia], fc = 1;
+                int br = r[ib], bg_c = g[ib], bb = b[ib], bc = 1;
+                mask = (1 << ia);
+                for (int k = 0; k < 4; ++k) {
+                    if (k == ia || k == ib) continue;
+                    if (dist[k][ia] <= dist[k][ib]) {
+                        mask |= (1 << k);
+                        fr += r[k]; fg_c += g[k]; fb += b[k]; ++fc;
+                    } else {
+                        br += r[k]; bg_c += g[k]; bb += b[k]; ++bc;
+                    }
+                }
+                fg = pack_avg(fr, fg_c, fb, fc);
+                bg = pack_avg(br, bg_c, bb, bc);
+            }
+            if (fg == bg || mask == 0 || mask == 15) {
+                emit_solid_cells(mask ? fg : bg, col, 1);
+                return;
+            }
+            if (tolerance) {
+                if (near_color(fg, bg, tolerance)) {
+                    emit_solid_cells(fg, col, 1);
+                    return;
+                }
+                const bool keep_fg = near_color(fg, last_fg, tolerance);
+                const bool keep_bg = near_color(bg, last_bg, tolerance);
+                const bool flip_fg = near_color(fg, last_bg, tolerance);
+                const bool flip_bg = near_color(bg, last_fg, tolerance);
+                if (flip_fg + flip_bg > keep_fg + keep_bg) {
+                    std::swap(fg, bg); mask ^= 15;
+                    if (flip_bg) fg = last_fg;
+                    if (flip_fg) bg = last_bg;
+                } else {
+                    if (keep_fg) fg = last_fg;
+                    if (keep_bg) bg = last_bg;
+                }
+            } else if ((bg == last_fg) + (fg == last_bg) > (fg == last_fg) + (bg == last_bg)) {
+                std::swap(fg, bg); mask ^= 15;
+            }
+            EncodedCell target{ fg, bg, (uint8_t)mask };
+            if (!full && use_cell_cache && cell_matches(target, prev_cells[row_cell_off + (size_t)col]))
+                return;
+            position(col);
+            emit_fg_bg(fg, bg);
+            std::memcpy(dst, kQuadGlyphs[mask], 4);
+            dst += 3;
+            cursor = col + 1;
+            if (use_cell_cache) prev_cells[row_cell_off + (size_t)col] = target;
         };
         auto dirty_mask = [&](int start, int count) {
             uint32_t bits = 0;
@@ -4405,19 +6254,18 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
             return bits;
         };
         auto span = [&](int first, int end) {
-            position(first);
             for (int col = first; col < end;) {
                 const int px = 2 * col;
                 const Color a = top[px], b = top[px+1], c = bottom[px], d = bottom[px+1];
                 if ((a ^ b) | (a ^ c) | (a ^ d)) {
-                    emit_quad(a,b,c,d);
+                    emit_quad(col, a, b, c, d);
                     ++col;
                 } else {
                     const int begin = col++;
                     const uint64_t pair = uint64_t(a) * 0x100000001ULL;
                     while (col < end && load_u64_unaligned(top+col*2) == pair &&
                            load_u64_unaligned(bottom+col*2) == pair) ++col;
-                    emit_solid(a, col - begin);
+                    emit_solid_cells(a, begin, col - begin);
                 }
             }
             if (!full && thresh > 0) {
@@ -4426,9 +6274,8 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
                 std::memcpy(old_top + 2*first, top + 2*first, bytes);
                 std::memcpy(old_bottom + 2*first, bottom + 2*first, bytes);
             }
-            cursor = end;
         };
-        if (full) {
+        if (full || resharpen) {
             span(0, cols);
         } else {
             int begin = -1;
@@ -4467,30 +6314,577 @@ Screen::draw_band(int y_start, int y_end, bool full, std::string& out) {
 }
 
 bool
-Screen::prepare_draw() {
+Screen::prepare_draw(bool* out_clear) {
     // Equal pixel counts need not imply equal row strides after a resize.
     const size_t pc = (size_t)width * (size_t)height;
-    const bool full = prev_width != width || prev_buffer.size() != pc || prev_tolerance != ansi_tolerance;
+    const bool need_clear = prev_width != width || prev_buffer.size() != pc || prev_tolerance != ansi_tolerance;
+    const bool full = need_clear || prev_protocol != protocol;
+    if (out_clear) *out_clear = need_clear;
     prev_tolerance = ansi_tolerance;
+    prev_protocol = protocol;
     prev_width = width;
-    if (full)
+    if (full) {
         prev_buffer.resize(pc);
+        if (protocol == TerminalProtocol::Ansi)
+            prev_cells.assign((size_t)(width / 2) * (size_t)(height / 2), EncodedCell{});
+        else
+            prev_cells.clear();
+    }
     return full;
+}
+
+bool
+Screen::apply_terminal_scroll(int d_cols, int d_rows, std::string& out_prefix) {
+    out_prefix.clear();
+    if (d_cols == 0 && d_rows == 0) return false;
+    if (protocol != TerminalProtocol::Ansi &&
+        protocol != TerminalProtocol::AnsiHalf &&
+        protocol != TerminalProtocol::AnsiFull)
+        return false;
+    const size_t pc = (size_t)width * (size_t)height;
+    if (prev_width != width || prev_buffer.size() != pc || buffer.size() != pc ||
+        prev_tolerance != ansi_tolerance || prev_protocol != protocol)
+        return false;
+    const int cw = (protocol == TerminalProtocol::Ansi) ? 2 : 1;
+    const int ch = (protocol == TerminalProtocol::AnsiFull) ? 1 : 2;
+    const int cols = width / cw;
+    const int rows = height / ch;
+    if (cols < 4 || rows < 4 || std::abs(d_cols) >= cols / 2 || std::abs(d_rows) >= rows / 2)
+        return false;
+
+    char seq[32];
+    out_prefix.append("\x1b[0m");
+    if (d_rows < 0) {
+        int len = std::snprintf(seq, sizeof(seq), "\x1b[%dS", -d_rows); // Scroll Up
+        out_prefix.append(seq, (size_t)len);
+    } else if (d_rows > 0) {
+        int len = std::snprintf(seq, sizeof(seq), "\x1b[%dT", d_rows); // Scroll Down
+        out_prefix.append(seq, (size_t)len);
+    }
+    if (d_cols != 0) {
+        const int r0 = std::max(0, d_rows);
+        const int r1 = std::min(rows, rows + d_rows);
+        const char op = (d_cols < 0) ? 'P' : '@'; // DCH (shift left) / ICH (shift right)
+        const int mag = std::abs(d_cols);
+        for (int r = r0; r < r1; ++r) {
+            int len = std::snprintf(seq, sizeof(seq), "\x1b[%d;1H\x1b[%d%c", r + 1, mag, op);
+            out_prefix.append(seq, (size_t)len);
+        }
+    }
+
+    // Shift prev_buffer pixels and prev_cells identically, invalidating newly exposed borders.
+    const int dx_px = d_cols * cw;
+    const int dy_px = d_rows * ch;
+    std::vector<Color> next_prev(pc);
+    for (int y = 0; y < height; ++y) {
+        const int sy = y - dy_px;
+        Color* dst_row = next_prev.data() + (size_t)y * (size_t)width;
+        const Color* cur_row = buffer.data() + (size_t)y * (size_t)width;
+        if (sy < 0 || sy >= height) {
+            for (int x = 0; x < width; ++x) dst_row[x] = cur_row[x] ^ 0xFFFFFFu;
+            continue;
+        }
+        const Color* src_row = prev_buffer.data() + (size_t)sy * (size_t)width;
+        for (int x = 0; x < width; ++x) {
+            const int sx = x - dx_px;
+            dst_row[x] = (sx >= 0 && sx < width) ? src_row[sx] : (cur_row[x] ^ 0xFFFFFFu);
+        }
+    }
+    prev_buffer.swap(next_prev);
+
+    if (prev_cells.size() == (size_t)cols * (size_t)rows) {
+        std::vector<EncodedCell> next_cells((size_t)cols * (size_t)rows);
+        for (int r = 0; r < rows; ++r) {
+            const int sr = r - d_rows;
+            if (sr < 0 || sr >= rows) continue;
+            for (int c = 0; c < cols; ++c) {
+                const int sc = c - d_cols;
+                if (sc >= 0 && sc < cols)
+                    next_cells[(size_t)r * (size_t)cols + (size_t)c] =
+                        prev_cells[(size_t)sr * (size_t)cols + (size_t)sc];
+            }
+        }
+        prev_cells.swap(next_cells);
+    }
+    return true;
+}
+
+Screen::MotionFlowStats
+Screen::estimate_motion_flow(const Mat4& view_xform,
+                             float src_fx, float src_fy,
+                             float dst_fx, float dst_fy,
+                             int dst_w, int dst_h,
+                             int cell_w, int cell_h) const {
+    MotionFlowStats stats{};
+    if (width <= 0 || height <= 0 || dst_w <= 0 || dst_h <= 0 ||
+        src_fx <= 0.0f || src_fy <= 0.0f || dst_fx <= 0.0f || dst_fy <= 0.0f ||
+        cell_w <= 0 || cell_h <= 0 || z_buffer.size() != (size_t)width * (size_t)height)
+        return stats;
+
+    constexpr int GX = 16, GY = 8;
+    float dxs[GX * GY];
+    float dys[GX * GY];
+    int n = 0;
+    double speed_sum = 0.0;
+    const float sx_scale = (float)dst_w / (float)width;
+    const float sy_scale = (float)dst_h / (float)height;
+    const float inv_cw = 1.0f / (float)cell_w;
+    const float inv_ch = 1.0f / (float)cell_h;
+
+    for (int gy = 0; gy < GY; ++gy) {
+        const int y = (height * (gy * 2 + 1)) / (GY * 2);
+        for (int gx = 0; gx < GX; ++gx) {
+            const int x = (width * (gx * 2 + 1)) / (GX * 2);
+            const float iz = z_buffer[(size_t)y * (size_t)width + (size_t)x];
+            Vec4 p;
+            if (iz > 0.0f) {
+                const float z = 1.0f / iz;
+                const float vx = ((float)x + 0.5f - (float)width * 0.5f) * z / src_fx;
+                const float vy = ((float)height * 0.5f - (float)y - 0.5f) * z / src_fy;
+                p = view_xform * Vec4(vx, vy, z, 1.0f);
+            } else {
+                const float vx = ((float)x + 0.5f - (float)width * 0.5f) / src_fx;
+                const float vy = ((float)height * 0.5f - (float)y - 0.5f) / src_fy;
+                p = view_xform * Vec4(vx, vy, 1.0f, 0.0f);
+            }
+            if (!(p.z > 1e-4f)) continue;
+            const float u = (float)dst_w * 0.5f + dst_fx * p.x / p.z;
+            const float v = (float)dst_h * 0.5f - dst_fy * p.y / p.z;
+            if (!std::isfinite(u) || !std::isfinite(v)) continue;
+            const float cur_x = ((float)x + 0.5f) * sx_scale;
+            const float cur_y = ((float)y + 0.5f) * sy_scale;
+            const float dx = u - cur_x;
+            const float dy = v - cur_y;
+            dxs[n] = dx;
+            dys[n] = dy;
+            speed_sum += std::hypotf(dx * inv_cw, dy * inv_ch);
+            ++n;
+        }
+    }
+    if (n == 0) return stats;
+    stats.mean_speed_cells = (float)(speed_sum / (double)n);
+
+    std::vector<float> sx(dxs, dxs + n);
+    std::vector<float> sy(dys, dys + n);
+    std::nth_element(sx.begin(), sx.begin() + n / 2, sx.end());
+    std::nth_element(sy.begin(), sy.begin() + n / 2, sy.end());
+    stats.med_dx_px = sx[(size_t)n / 2];
+    stats.med_dy_px = sy[(size_t)n / 2];
+
+    int agree = 0;
+    const float tol_x = 1.5f * (float)cell_w;
+    const float tol_y = 1.5f * (float)cell_h;
+    for (int i = 0; i < n; ++i) {
+        if (std::fabs(dxs[i] - stats.med_dx_px) <= tol_x &&
+            std::fabs(dys[i] - stats.med_dy_px) <= tol_y)
+            ++agree;
+    }
+    stats.consensus = (float)agree / (float)n;
+    return stats;
+}
+
+void
+Screen::draw_kitty() {
+    if (width <= 0 || height <= 0 || buffer.size() != (size_t)width * (size_t)height) {
+        prev_buffer.clear();
+        output_buf.clear();
+        return;
+    }
+    bool need_clear = false;
+    const bool full = prepare_draw(&need_clear);
+    if (!full && std::memcmp(buffer.data(), prev_buffer.data(), buffer.size() * sizeof(Color)) == 0) {
+        output_buf.clear();
+        return;
+    }
+    std::memcpy(prev_buffer.data(), buffer.data(), buffer.size() * sizeof(Color));
+
+    // Pack 0x00RRGGBB -> tightly packed 24-bit RGB bytes
+    const size_t rgb_bytes = buffer.size() * 3u;
+    if (draw_scratch.size() < rgb_bytes) draw_scratch.resize(rgb_bytes);
+    uint8_t* dst = (uint8_t*)draw_scratch.data();
+    for (size_t i = 0; i < buffer.size(); ++i) {
+        Color c = buffer[i];
+        dst[i * 3 + 0] = (uint8_t)((c >> 16) & 0xFF);
+        dst[i * 3 + 1] = (uint8_t)((c >> 8) & 0xFF);
+        dst[i * 3 + 2] = (uint8_t)(c & 0xFF);
+    }
+
+    static constexpr char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const size_t b64_len = ((rgb_bytes + 2u) / 3u) * 4u;
+    constexpr size_t CHUNK = 4096u;
+    output_buf.clear();
+    output_buf.reserve(b64_len + (b64_len / CHUNK + 2u) * 32u + 64u);
+    output_buf.append(need_clear ? "\x1b[?2026h\x1b[2J\x1b[H" : "\x1b[?2026h\x1b[H");
+
+    // Encode Base64 in 4096-byte chunks (3072 raw bytes -> 4096 Base64 chars)
+    constexpr size_t RAW_PER_CHUNK = 3072u;
+    char hdr[64];
+    size_t off = 0;
+    bool first = true;
+    while (off < rgb_bytes) {
+        const size_t take = std::min(RAW_PER_CHUNK, rgb_bytes - off);
+        const bool more = (off + take) < rgb_bytes;
+        int hlen = 0;
+        if (first) {
+            hlen = std::snprintf(hdr, sizeof(hdr), "\x1b_Ga=T,f=24,s=%d,v=%d,i=1,C=1,q=2,m=%d;",
+                                 width, height, more ? 1 : 0);
+            first = false;
+        } else {
+            hlen = std::snprintf(hdr, sizeof(hdr), "\x1b_Gm=%d;", more ? 1 : 0);
+        }
+        output_buf.append(hdr, (size_t)hlen);
+        for (size_t i = 0; i < take; i += 3) {
+            uint32_t v = (uint32_t)dst[off + i] << 16;
+            if (i + 1 < take) v |= (uint32_t)dst[off + i + 1] << 8;
+            if (i + 2 < take) v |= (uint32_t)dst[off + i + 2];
+            char quad[4] = {
+                b64[(v >> 18) & 63],
+                b64[(v >> 12) & 63],
+                (i + 1 < take) ? b64[(v >> 6) & 63] : '=',
+                (i + 2 < take) ? b64[v & 63] : '='
+            };
+            output_buf.append(quad, 4);
+        }
+        output_buf.append("\x1b\\");
+        off += take;
+    }
+    output_buf.append("\x1b[?2026l");
+}
+
+void
+Screen::draw_sixel() {
+    if (width <= 0 || height <= 0 || buffer.size() != (size_t)width * (size_t)height) {
+        prev_buffer.clear();
+        output_buf.clear();
+        return;
+    }
+    bool need_clear = false;
+    const bool full = prepare_draw(&need_clear);
+    if (!full && std::memcmp(buffer.data(), prev_buffer.data(), buffer.size() * sizeof(Color)) == 0) {
+        output_buf.clear();
+        return;
+    }
+    std::memcpy(prev_buffer.data(), buffer.data(), buffer.size() * sizeof(Color));
+
+    // Adaptive 256-color Median-Cut quantization over 5:5:5 RGB histogram + 4x4 Bayer dither.
+    const size_t pc = (size_t)width * (size_t)height;
+    if (draw_scratch.size() < pc) draw_scratch.resize(pc);
+    uint8_t* qidx = (uint8_t*)draw_scratch.data();
+
+    struct HistBin { uint16_t rgb555; uint32_t count; };
+    std::vector<uint32_t> hist(32768, 0);
+    for (size_t i = 0; i < pc; ++i) {
+        Color c = buffer[i];
+        uint16_t k = (uint16_t)((((c >> 19) & 31u) << 10) | (((c >> 11) & 31u) << 5) | ((c >> 3) & 31u));
+        hist[k]++;
+    }
+
+    std::vector<HistBin> bins;
+    bins.reserve(1024);
+    for (uint32_t k = 0; k < 32768; ++k) {
+        if (hist[k]) bins.push_back({ (uint16_t)k, hist[k] });
+    }
+
+    struct ColorBox { size_t begin, end; uint32_t pop; uint8_t r_span, g_span, b_span; };
+    auto make_box = [&](size_t begin, size_t end) -> ColorBox {
+        uint8_t rmin = 31, rmax = 0, gmin = 31, gmax = 0, bmin = 31, bmax = 0;
+        uint32_t pop = 0;
+        for (size_t i = begin; i < end; ++i) {
+            uint16_t k = bins[i].rgb555;
+            uint8_t r = (uint8_t)((k >> 10) & 31), g = (uint8_t)((k >> 5) & 31), b = (uint8_t)(k & 31);
+            rmin = std::min(rmin, r); rmax = std::max(rmax, r);
+            gmin = std::min(gmin, g); gmax = std::max(gmax, g);
+            bmin = std::min(bmin, b); bmax = std::max(bmax, b);
+            pop += bins[i].count;
+        }
+        return { begin, end, pop, (uint8_t)(rmax - rmin), (uint8_t)(gmax - gmin), (uint8_t)(bmax - bmin) };
+    };
+
+    std::vector<ColorBox> boxes;
+    boxes.reserve(256);
+    if (!bins.empty()) boxes.push_back(make_box(0, bins.size()));
+    while (boxes.size() < 256) {
+        int best = -1;
+        uint64_t best_score = 0;
+        for (size_t i = 0; i < boxes.size(); ++i) {
+            const auto& bx = boxes[i];
+            if (bx.end - bx.begin < 2) continue;
+            uint8_t mspan = std::max({ bx.r_span, bx.g_span, bx.b_span });
+            uint64_t score = (uint64_t)mspan * (uint64_t)bx.pop;
+            if (score > best_score) { best_score = score; best = (int)i; }
+        }
+        if (best < 0) break;
+        ColorBox bx = boxes[(size_t)best];
+        int axis = 0;
+        if (bx.g_span >= bx.r_span && bx.g_span >= bx.b_span) axis = 1;
+        else if (bx.b_span >= bx.r_span && bx.b_span >= bx.g_span) axis = 2;
+        std::sort(bins.begin() + (ptrdiff_t)bx.begin, bins.begin() + (ptrdiff_t)bx.end,
+                  [axis](const HistBin& a, const HistBin& b) {
+                      int shift = (axis == 0) ? 10 : (axis == 1 ? 5 : 0);
+                      return ((a.rgb555 >> shift) & 31) < ((b.rgb555 >> shift) & 31);
+                  });
+        uint32_t half = bx.pop / 2, acc = 0;
+        size_t mid = bx.begin + 1;
+        for (size_t i = bx.begin; i + 1 < bx.end; ++i) {
+            acc += bins[i].count;
+            mid = i + 1;
+            if (acc >= half) break;
+        }
+        boxes[(size_t)best] = make_box(bx.begin, mid);
+        boxes.push_back(make_box(mid, bx.end));
+    }
+
+    const int pal_count = (int)boxes.size();
+    uint8_t pal_r[256]{}, pal_g[256]{}, pal_b[256]{};
+    std::vector<int16_t> lut(32768, -1);
+    for (int p = 0; p < pal_count; ++p) {
+        uint64_t sr = 0, sg = 0, sb = 0, sp = 0;
+        for (size_t i = boxes[(size_t)p].begin; i < boxes[(size_t)p].end; ++i) {
+            uint16_t k = bins[i].rgb555;
+            uint32_t c = bins[i].count;
+            uint8_t r8 = (uint8_t)(((k >> 10) & 31) * 255 / 31);
+            uint8_t g8 = (uint8_t)(((k >> 5) & 31) * 255 / 31);
+            uint8_t b8 = (uint8_t)((k & 31) * 255 / 31);
+            sr += (uint64_t)r8 * c;
+            sg += (uint64_t)g8 * c;
+            sb += (uint64_t)b8 * c;
+            sp += c;
+            lut[k] = (int16_t)p;
+        }
+        if (sp > 0) {
+            pal_r[p] = (uint8_t)(sr / sp);
+            pal_g[p] = (uint8_t)(sg / sp);
+            pal_b[p] = (uint8_t)(sb / sp);
+        }
+    }
+
+    static constexpr int bayer4[4][4] = {
+        { -7,  1, -5,  3 },
+        {  5, -3,  7, -1 },
+        { -4,  4, -6,  2 },
+        {  8,  0,  6, -2 }
+    };
+    for (int y = 0; y < height; ++y) {
+        const Color* row = buffer.data() + (size_t)y * (size_t)width;
+        uint8_t* qrow = qidx + (size_t)y * (size_t)width;
+        const int* brow = bayer4[y & 3];
+        for (int x = 0; x < width; ++x) {
+            Color c = row[x];
+            int d = brow[x & 3];
+            int r = std::clamp((int)((c >> 16) & 0xFF) + d, 0, 255);
+            int g = std::clamp((int)((c >> 8) & 0xFF) + d, 0, 255);
+            int b = std::clamp((int)(c & 0xFF) + d, 0, 255);
+            uint16_t dk = (uint16_t)(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
+            int16_t pid = lut[dk];
+            if (pid < 0) {
+                uint16_t sk = (uint16_t)((((c >> 19) & 31u) << 10) | (((c >> 11) & 31u) << 5) | ((c >> 3) & 31u));
+                pid = lut[sk];
+                if (pid < 0) pid = 0;
+            }
+            qrow[x] = (uint8_t)pid;
+        }
+    }
+
+    output_buf.clear();
+    output_buf.reserve(pc / 2 + 4096u);
+    output_buf.append(need_clear ? "\x1b[?2026h\x1b[2J\x1b[H" : "\x1b[?2026h\x1b[H");
+    char hdr[64];
+    int hlen = std::snprintf(hdr, sizeof(hdr), "\x1bP0;1;0q\"1;1;%d;%d", width, height);
+    output_buf.append(hdr, (size_t)hlen);
+
+    for (int idx = 0; idx < pal_count; ++idx) {
+        int r100 = ((int)pal_r[idx] * 100 + 127) / 255;
+        int g100 = ((int)pal_g[idx] * 100 + 127) / 255;
+        int b100 = ((int)pal_b[idx] * 100 + 127) / 255;
+        int plen = std::snprintf(hdr, sizeof(hdr), "#%d;2;%d;%d;%d", idx, r100, g100, b100);
+        output_buf.append(hdr, (size_t)plen);
+    }
+
+    std::vector<uint8_t> band_masks((size_t)width);
+    for (int y0 = 0; y0 < height; y0 += 6) {
+        const int bh = std::min(6, height - y0);
+        bool band_used[256]{};
+        for (int dy = 0; dy < bh; ++dy) {
+            const uint8_t* row = qidx + (size_t)(y0 + dy) * (size_t)width;
+            for (int x = 0; x < width; ++x) band_used[row[x]] = true;
+        }
+        bool first_color = true;
+        for (int idx = 0; idx < pal_count; ++idx) {
+            if (!band_used[idx]) continue;
+            if (!first_color) output_buf.push_back('$');
+            first_color = false;
+            int clen = std::snprintf(hdr, sizeof(hdr), "#%d", idx);
+            output_buf.append(hdr, (size_t)clen);
+
+            int last_nonzero = -1;
+            for (int x = 0; x < width; ++x) {
+                uint8_t m = 0;
+                for (int dy = 0; dy < bh; ++dy) {
+                    if (qidx[(size_t)(y0 + dy) * (size_t)width + (size_t)x] == idx)
+                        m |= (uint8_t)(1u << dy);
+                }
+                band_masks[(size_t)x] = m;
+                if (m) last_nonzero = x;
+            }
+            if (last_nonzero < 0) continue;
+            int x = 0;
+            while (x <= last_nonzero) {
+                uint8_t m = band_masks[(size_t)x];
+                int run = 1;
+                while (x + run <= last_nonzero && band_masks[(size_t)(x + run)] == m) ++run;
+                char ch = (char)(63 + m);
+                if (run >= 4) {
+                    int rlen = std::snprintf(hdr, sizeof(hdr), "!%d%c", run, ch);
+                    output_buf.append(hdr, (size_t)rlen);
+                } else {
+                    output_buf.append((size_t)run, ch);
+                }
+                x += run;
+            }
+        }
+        if (y0 + 6 < height) output_buf.push_back('-');
+    }
+    output_buf.append("\x1b\\\x1b[?2026l");
+}
+
+void
+Screen::draw_ansi_half() {
+    if (width < 1 || height < 2 || buffer.size() != (size_t)width * (size_t)height) {
+        prev_buffer.clear();
+        output_buf.clear();
+        return;
+    }
+    bool need_clear = false;
+    const bool full = prepare_draw(&need_clear);
+    const int rows = height / 2;
+    const int tol = ansi_tolerance;
+    auto close_rgb = [&](Color a, Color b) {
+        if (a == b) return true;
+        if (tol == 0) return false;
+        return std::abs((int)((a >> 16) & 0xFF) - (int)((b >> 16) & 0xFF)) <= tol &&
+               std::abs((int)((a >> 8) & 0xFF) - (int)((b >> 8) & 0xFF)) <= tol &&
+               std::abs((int)(a & 0xFF) - (int)(b & 0xFF)) <= tol;
+    };
+    output_buf.clear();
+    output_buf.reserve((size_t)width * (size_t)rows * 16u + 64u);
+    output_buf.append(need_clear ? "\x1b[?2026h\x1b[2J\x1b[H" : (full ? "\x1b[?2026h\x1b[H" : "\x1b[?2026h"));
+    Color last_fg = ~0u, last_bg = ~0u;
+    int cur_r = -1, cur_c = -1;
+    bool any = false;
+    char seq[64];
+    for (int r = 0; r < rows; ++r) {
+        const Color* top = buffer.data() + (size_t)(r * 2) * (size_t)width;
+        const Color* bot = top + (size_t)width;
+        Color* ptop = prev_buffer.data() + (size_t)(r * 2) * (size_t)width;
+        Color* pbot = ptop + (size_t)width;
+        for (int c = 0; c < width; ++c) {
+            Color ct = top[c], cb = bot[c];
+            if (!full && close_rgb(ct, ptop[c]) && close_rgb(cb, pbot[c])) continue;
+            ptop[c] = ct;
+            pbot[c] = cb;
+            any = true;
+            if (cur_r != r || cur_c != c) {
+                int len = std::snprintf(seq, sizeof(seq), "\x1b[%d;%dH", r + 1, c + 1);
+                output_buf.append(seq, (size_t)len);
+            }
+            const bool need_fg = (last_fg == ~0u || !close_rgb(ct, last_fg));
+            const bool need_bg = (last_bg == ~0u || !close_rgb(cb, last_bg));
+            if (need_fg && need_bg) {
+                int len = std::snprintf(seq, sizeof(seq), "\x1b[38;2;%u;%u;%u;48;2;%u;%u;%um",
+                                        (ct >> 16) & 0xFF, (ct >> 8) & 0xFF, ct & 0xFF,
+                                        (cb >> 16) & 0xFF, (cb >> 8) & 0xFF, cb & 0xFF);
+                output_buf.append(seq, (size_t)len);
+                last_fg = ct; last_bg = cb;
+            } else if (need_fg) {
+                int len = std::snprintf(seq, sizeof(seq), "\x1b[38;2;%u;%u;%um",
+                                        (ct >> 16) & 0xFF, (ct >> 8) & 0xFF, ct & 0xFF);
+                output_buf.append(seq, (size_t)len);
+                last_fg = ct;
+            } else if (need_bg) {
+                int len = std::snprintf(seq, sizeof(seq), "\x1b[48;2;%u;%u;%um",
+                                        (cb >> 16) & 0xFF, (cb >> 8) & 0xFF, cb & 0xFF);
+                output_buf.append(seq, (size_t)len);
+                last_bg = cb;
+            }
+            output_buf.append("\xE2\x96\x80", 3); // U+2580 UPPER HALF BLOCK
+            cur_r = r;
+            cur_c = c + 1;
+        }
+    }
+    if (!any && !full) output_buf.clear();
+    else output_buf.append("\x1b[?2026l");
+}
+
+void
+Screen::draw_ansi_full() {
+    if (width < 1 || height < 1 || buffer.size() != (size_t)width * (size_t)height) {
+        prev_buffer.clear();
+        output_buf.clear();
+        return;
+    }
+    bool need_clear = false;
+    const bool full = prepare_draw(&need_clear);
+    const int tol = ansi_tolerance;
+    auto close_rgb = [&](Color a, Color b) {
+        if (a == b) return true;
+        if (tol == 0) return false;
+        return std::abs((int)((a >> 16) & 0xFF) - (int)((b >> 16) & 0xFF)) <= tol &&
+               std::abs((int)((a >> 8) & 0xFF) - (int)((b >> 8) & 0xFF)) <= tol &&
+               std::abs((int)(a & 0xFF) - (int)(b & 0xFF)) <= tol;
+    };
+    output_buf.clear();
+    output_buf.reserve((size_t)width * (size_t)height * 12u + 64u);
+    output_buf.append(need_clear ? "\x1b[?2026h\x1b[2J\x1b[H" : (full ? "\x1b[?2026h\x1b[H" : "\x1b[?2026h"));
+    Color last_bg = ~0u;
+    int cur_r = -1, cur_c = -1;
+    bool any = false;
+    char seq[48];
+    for (int r = 0; r < height; ++r) {
+        const Color* row = buffer.data() + (size_t)r * (size_t)width;
+        Color* prow = prev_buffer.data() + (size_t)r * (size_t)width;
+        for (int c = 0; c < width; ++c) {
+            Color cb = row[c];
+            if (!full && close_rgb(cb, prow[c])) continue;
+            prow[c] = cb;
+            any = true;
+            if (cur_r != r || cur_c != c) {
+                int len = std::snprintf(seq, sizeof(seq), "\x1b[%d;%dH", r + 1, c + 1);
+                output_buf.append(seq, (size_t)len);
+            }
+            if (last_bg == ~0u || !close_rgb(cb, last_bg)) {
+                int len = std::snprintf(seq, sizeof(seq), "\x1b[48;2;%u;%u;%um",
+                                        (cb >> 16) & 0xFF, (cb >> 8) & 0xFF, cb & 0xFF);
+                output_buf.append(seq, (size_t)len);
+                last_bg = cb;
+            }
+            output_buf.push_back(' ');
+            cur_r = r;
+            cur_c = c + 1;
+        }
+    }
+    if (!any && !full) output_buf.clear();
+    else output_buf.append("\x1b[?2026l");
 }
 
 void
 Screen::draw() {
+    if (protocol == TerminalProtocol::AnsiHalf) { draw_ansi_half(); return; }
+    if (protocol == TerminalProtocol::AnsiFull) { draw_ansi_full(); return; }
+    if (protocol == TerminalProtocol::Kitty) { draw_kitty(); return; }
+    if (protocol == TerminalProtocol::Sixel) { draw_sixel(); return; }
     if (width < 2 || height < 2 || buffer.size() != (size_t)width * (size_t)height) {
         prev_buffer.clear();
         output_buf.clear();
         return;
     }
     const int rows = height / 2;
-    const bool full = prepare_draw();
-    output_buf = full ? "\x1b[?2026h\x1b[2J\x1b[H" : "\x1b[?2026h";
+    bool need_clear = false;
+    const bool full = prepare_draw(&need_clear);
+    output_buf = need_clear ? "\x1b[?2026h\x1b[2J\x1b[H" : (full ? "\x1b[?2026h\x1b[H" : "\x1b[?2026h");
     const size_t capacity = draw_band_max_bytes(0, rows);
     if (capacity > draw_scratch.size()) draw_scratch.resize(capacity);
     const size_t written = draw_band_raw(0, rows, full, draw_scratch.data());
+    prev_encode_level = adaptive_encode_level;
     output_buf.append(draw_scratch.data(), written);
     output_buf.append("\x1b[?2026l");
 }
@@ -4844,8 +7238,11 @@ Camera::Camera() {
 }
 void
 Camera::update_from(const Screen& s) {
-    if (s.height > 0)
-        width = (0.5f * (float)s.width) / (float)s.height;
+    if (s.height > 0) {
+        const float pixel_aspect =
+            (s.protocol == TerminalProtocol::Ansi || s.protocol == TerminalProtocol::AnsiFull) ? 0.5f : 1.0f;
+        width = (pixel_aspect * (float)s.width) / (float)s.height;
+    }
 }
 
 void
@@ -8887,6 +11284,47 @@ Renderer::update() {
     if (output == Output::Console) {
         screen.update();
         camera.update_from(screen);
+        if (adaptive_ansi_enabled && screen.protocol == TerminalProtocol::Ansi &&
+            screen.width > 0 && screen.height > 0 && camera.width > 0.01f) {
+            float dt = 0.016f;
+            if (adapt_last_time != std::chrono::steady_clock::time_point{}) {
+                dt = std::chrono::duration<float>(frame_start - adapt_last_time).count();
+                dt = std::clamp(dt, 0.001f, 0.25f);
+            }
+            adapt_last_time = frame_start;
+            float motion_sps = 0.0f; // screen-widths per second
+            const float cur_fx = (float)screen.width * camera.n / std::max(0.01f, camera.width);
+            const float cur_fy = (float)screen.height * camera.n;
+            if (adapt_cam_valid && adapt_fx > 0.0f && adapt_fy > 0.0f) {
+                const Mat4 prev_to_next = build_view_matrix() * adapt_inv_view;
+                auto flow = screen.estimate_motion_flow(prev_to_next, adapt_fx, adapt_fy,
+                                                        cur_fx, cur_fy, screen.width, screen.height, 2, 2);
+                const float cols_f = std::max(1.0f, (float)(screen.width / 2));
+                motion_sps = (flow.mean_speed_cells / cols_f) / dt;
+            }
+            adapt_inv_view = build_inv_view_matrix();
+            adapt_fx = cur_fx;
+            adapt_fy = cur_fy;
+            adapt_cam_valid = true;
+            const float alpha = (motion_sps >= smooth_motion_cps) ? 0.70f : 0.75f;
+            smooth_motion_cps = (1.0f - alpha) * smooth_motion_cps + alpha * motion_sps;
+
+            int desired = screen.adaptive_encode_level;
+            if (motion_sps < 0.15f && smooth_motion_cps < 0.45f) {
+                desired = 0; // Immediate crisp quarter-block recovery on stop
+            } else if (smooth_motion_cps >= 1.60f) {
+                desired = 2; // full-block (1x1) encoding on violent camera flicks
+            } else if (smooth_motion_cps >= 0.75f) {
+                desired = std::max(desired, 1); // half-block (1x2) encoding on fast swings
+            } else if (smooth_motion_cps < 0.35f) {
+                desired = 0;
+            } else if (desired == 2 && smooth_motion_cps < 1.00f) {
+                desired = 1;
+            }
+            screen.adaptive_encode_level = desired;
+        } else {
+            screen.adaptive_encode_level = 0;
+        }
     }
     render_frame();
     // Frame limiter (after render, so sleep paces from previous frame end)
@@ -10063,12 +12501,45 @@ Renderer::composite_frame() {
             return;
         }
     }
+    std::string scroll_prefix;
+    if (scroll_compensation_enabled && pres_cam_valid &&
+        (screen.protocol == TerminalProtocol::Ansi ||
+         screen.protocol == TerminalProtocol::AnsiHalf ||
+         screen.protocol == TerminalProtocol::AnsiFull) &&
+        screen.width > 0 && screen.height > 0 && camera.width > 0.01f &&
+        screen.prev_width == screen.width && screen.prev_buffer.size() == screen.buffer.size() &&
+        screen.prev_protocol == screen.protocol && screen.prev_tolerance == screen.ansi_tolerance) {
+        const float fx = (float)screen.width * camera.n / std::max(0.01f, camera.width);
+        const float fy = (float)screen.height * camera.n;
+        const int cw = (screen.protocol == TerminalProtocol::Ansi) ? 2 : 1;
+        const int ch = (screen.protocol == TerminalProtocol::AnsiFull) ? 1 : 2;
+        const Mat4 cur_to_prev = pres_view * build_inv_view_matrix();
+        auto flow = screen.estimate_motion_flow(cur_to_prev, fx, fy, fx, fy,
+                                                screen.width, screen.height, cw, ch);
+        if (flow.consensus >= 0.55f) {
+            const int d_cols = (int)std::lround(-flow.med_dx_px / (float)cw);
+            const int d_rows = (int)std::lround(-flow.med_dy_px / (float)ch);
+            if (std::abs(d_cols) >= 2 || std::abs(d_rows) >= 1)
+                screen.apply_terminal_scroll(d_cols, d_rows, scroll_prefix);
+        }
+    }
+    pres_view = frame_vm;
+    pres_cam_valid = true;
+
     const int draw_rows = screen.height / 2;
     const int cols = screen.width / 2;
     const int total_workers = num_threads + 1;
     const size_t cells = (size_t)cols * draw_rows;
     const bool match = screen.prev_width == screen.width && screen.prev_buffer.size() == screen.buffer.size() &&
-                       screen.prev_tolerance == screen.ansi_tolerance;
+                       screen.prev_tolerance == screen.ansi_tolerance && screen.prev_protocol == screen.protocol &&
+                       screen.adaptive_encode_level >= screen.prev_encode_level;
+    if (screen.protocol != TerminalProtocol::Ansi) {
+        screen.draw();
+        if (!scroll_prefix.empty() && screen.output_buf.size() >= 8 &&
+            screen.output_buf.compare(0, 8, "\x1b[?2026h") == 0) {
+            screen.output_buf.insert(8, scroll_prefix);
+        }
+    } else {
     // Trim unchanged borders before waking the pool. For large frames leave the
     // comparison to the bands to avoid a serial scan of several MiB.
     int first = 0, last = draw_rows;
@@ -10083,10 +12554,11 @@ Renderer::composite_frame() {
     }
     const int rows = last - first;
     const size_t work = (size_t)rows * cols;
-    if (match && rows == 0) {
+    if (match && rows == 0 && scroll_prefix.empty()) {
         screen.output_buf.clear();
     } else if (running && num_threads > 0 && work >= 4096 && rows >= 8) {
-        draw_is_full = screen.prepare_draw();
+        bool need_clear = false;
+        draw_is_full = screen.prepare_draw(&need_clear);
         draw_first_row = first; draw_row_count = rows;
         // Size by cells, not by terminal height alone. Keep enough independent
         // bands to balance busy rows while amortizing SGR restarts and atomics.
@@ -10095,15 +12567,20 @@ Renderer::composite_frame() {
             draw_band_bufs.resize((size_t)draw_num_chunks);
         draw_chunk_idx.store(0, std::memory_order_relaxed);
         dispatch_phase(WorkerPhase::DRAW_BANDS, [&] { run_draw_slice(num_threads); });
-        size_t total_len = 32;
+        screen.prev_encode_level = screen.adaptive_encode_level;
+        size_t total_len = 32 + scroll_prefix.size();
         for (int i = 0; i < draw_num_chunks; ++i)
             total_len += draw_band_bufs[(size_t)i].len;
         screen.output_buf.clear();
         screen.output_buf.reserve(total_len);
-        if (draw_is_full)
+        if (need_clear)
             screen.output_buf.append("\x1b[?2026h\x1b[2J\x1b[H");
-        else
+        else if (draw_is_full)
+            screen.output_buf.append("\x1b[?2026h\x1b[H");
+        else {
             screen.output_buf.append("\x1b[?2026h");
+            if (!scroll_prefix.empty()) screen.output_buf.append(scroll_prefix);
+        }
         for (int i = 0; i < draw_num_chunks; ++i) {
             const auto& b = draw_band_bufs[(size_t)i];
             if (b.len > 0)
@@ -10113,7 +12590,12 @@ Renderer::composite_frame() {
         else screen.output_buf.append("\x1b[?2026l");
     } else {
         screen.draw();
-        if (screen.output_buf.size() == 16) screen.output_buf.clear();
+        if (!scroll_prefix.empty() && screen.output_buf.size() >= 8 &&
+            screen.output_buf.compare(0, 8, "\x1b[?2026h") == 0) {
+            screen.output_buf.insert(8, scroll_prefix);
+        }
+        if (screen.output_buf.size() == 16 && scroll_prefix.empty()) screen.output_buf.clear();
+    }
     }
     auto tc2 = prof_now();
     last_profile.draw_band_ms = prof_ms(tc1, tc2);
@@ -10498,7 +12980,8 @@ Renderer::set_async_io(bool enabled) {
 }
 void
 Renderer::set_color_threshold(int threshold) {
-    screen.color_diff_threshold = std::max(0, threshold);
+    base_color_threshold = std::max(0, threshold);
+    screen.color_diff_threshold = base_color_threshold;
 }
 void
 Renderer::set_fog(bool enabled, Vec3 color, float start, float end) {
@@ -10627,6 +13110,18 @@ void
 Renderer::controller() {
     camera.controller();
 }
+
+TerminalProtocol
+Renderer::detect_terminal_protocol() {
+    const char* term = std::getenv("TERM");
+    if (std::getenv("KITTY_WINDOW_ID") || std::getenv("GHOSTTY_RESOURCES_DIR") ||
+        (term && std::strstr(term, "kitty") != nullptr))
+        return TerminalProtocol::Kitty;
+    if (std::getenv("WEZTERM_EXECUTABLE") || std::getenv("WT_SESSION") ||
+        (term && std::strstr(term, "sixel") != nullptr))
+        return TerminalProtocol::Sixel;
+    return TerminalProtocol::Ansi;
+}
 void
 Renderer::hiz_clear() {
     hiz_buffer.clear();
@@ -10691,8 +13186,13 @@ using render_engine::RenderEffects;
 using render_engine::Tile;
 using render_engine::ID;
 using render_engine::AA;
+using render_engine::TerminalProtocol;
 using render_engine::Cell;
 using render_engine::Stopwatch;
+using render_engine::Key;
+using render_engine::EventType;
+using render_engine::Event;
+using render_engine::InputState;
 using render_engine::Screen;
 using render_engine::TileScreen;
 using render_engine::ScreenBounds;

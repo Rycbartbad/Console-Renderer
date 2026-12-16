@@ -181,6 +181,44 @@ static void tty_restore(int sig) {
 }
 #endif
 
+static void
+input_api() {
+    InputState in;
+    in.begin_frame();
+    in.feed_key('w', true, 'w');
+    in.feed_key((int)Key::MouseLeft, true);
+    in.feed_mouse_pos(10, 20); // initial baseline
+    in.feed_mouse_pos(15, 25); // delta (+5, +5)
+    in.feed_resize(160, 80);   // initial size (no Resize event yet)
+    in.feed_resize(240, 120);  // actual resize
+
+    CHECK(in.is_key_down('W') && in.is_key_down('w'));
+    CHECK(in.is_key_pressed('W'));
+    CHECK(!in.is_key_released('W'));
+    CHECK(in.is_mouse_down(Key::MouseLeft));
+    int mx = 0, my = 0, dx = 0, dy = 0, rw = 0, rh = 0;
+    in.mouse_pos(mx, my);
+    in.mouse_delta(dx, dy);
+    CHECK(mx == 15 && my == 25 && dx == 5 && dy == 5);
+    CHECK(in.was_resized(rw, rh) && rw == 240 && rh == 120);
+
+    Event ev;
+    CHECK(in.poll_event(ev) && ev.type == EventType::KeyDown && ev.key == 'W' && ev.ch == 'w');
+    CHECK(in.poll_event(ev) && ev.type == EventType::MouseDown && ev.key == (int)Key::MouseLeft);
+    CHECK(in.poll_event(ev) && ev.type == EventType::MouseMove && ev.dx == 5 && ev.dy == 5);
+    CHECK(in.poll_event(ev) && ev.type == EventType::Resize && ev.x == 240 && ev.y == 120);
+    CHECK(!in.poll_event(ev));
+
+    in.begin_frame();
+    in.feed_key('W', false);
+    CHECK(!in.is_key_down('W') && !in.is_key_pressed('W') && in.is_key_released('W'));
+    CHECK(in.poll_event(ev) && ev.type == EventType::KeyUp && ev.key == 'W');
+
+    Renderer off(Renderer::Output::Offscreen);
+    off.input().feed_key(Key::Space, true, ' ');
+    CHECK(off.poll_event(ev) && ev.type == EventType::KeyDown && ev.key == (int)Key::Space);
+}
+
 int main() {
 #ifdef _WIN32
     const RECT monitor{ -1920, -200, 0, 880 };
@@ -193,6 +231,7 @@ int main() {
     tty_restore(SIGTERM);
     input_bytes();
 #endif
+    input_api();
     redirected_output();
     std::puts("platform regression passed");
 }

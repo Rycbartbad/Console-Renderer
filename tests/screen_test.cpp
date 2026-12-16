@@ -125,4 +125,118 @@ int main() {
     button.draw(l);
     assert(!l.cell(19, 9).transparent && l.cell(20, 9).transparent);
     assert(!button.handle_click(0.5f, 0.25f));
+
+    // Kitty Graphics Protocol & Sixel encoding checks
+    Screen ps;
+    ps.width = 40;
+    ps.height = 30;
+    ps.buffer.assign(40 * 30, 0xFF0000u);
+    ps.protocol = TerminalProtocol::Kitty;
+    ps.draw();
+    assert(ps.output_buf.find("\x1b_Ga=T,f=24,s=40,v=30,i=1,C=1,q=2,m=1;") != std::string::npos);
+    assert(ps.output_buf.find("\x1b_Gm=0;") != std::string::npos);
+    assert(ps.output_buf.find("\x1b[?2026l") != std::string::npos);
+    ps.draw();
+    assert(ps.output_buf.empty()); // idle frame emits 0 bytes
+
+    // Switch to Sixel: should force full frame + emit DCS + palette + RLE + ST
+    ps.protocol = TerminalProtocol::Sixel;
+    ps.buffer[0] = 0x00FF00u;
+    ps.draw();
+    assert(ps.output_buf.find("\x1bP0;1;0q\"1;1;40;30") != std::string::npos);
+    assert(ps.output_buf.find(";2;100;0;0") != std::string::npos);
+    assert(ps.output_buf.find(";2;0;100;0") != std::string::npos);
+    assert(ps.output_buf.find("!40") != std::string::npos); // RLE run of 40 pixels
+    assert(ps.output_buf.find("\x1b\\") != std::string::npos);
+    ps.draw();
+    assert(ps.output_buf.empty()); // idle frame emits 0 bytes
+
+    // Half-block and Full-block ANSI modes
+    ps.protocol = TerminalProtocol::AnsiHalf;
+    ps.width = 4; ps.height = 4;
+    ps.buffer.assign(16, 0x112233u);
+    ps.draw();
+    assert(ps.output_buf.find("\xE2\x96\x80") != std::string::npos);
+    ps.draw();
+    assert(ps.output_buf.empty());
+
+    ps.protocol = TerminalProtocol::AnsiFull;
+    ps.width = 4; ps.height = 2;
+    ps.buffer.assign(8, 0x445566u);
+    ps.draw();
+    assert(ps.output_buf.find("\x1b[48;2;68;85;102m ") != std::string::npos);
+    ps.draw();
+    assert(ps.output_buf.empty());
+
+    // Cell-level state diffing: pixels changing while resolving to the exact same (fg, bg, mask) emit nothing.
+    Screen cc;
+    cc.width = 16; cc.height = 8; // 8x4 cells
+    cc.clear();
+    cc.buffer[0] = 0x000000u; cc.buffer[1] = 0x000000u;
+    cc.buffer[cc.width] = 0x101010u; cc.buffer[cc.width + 1] = 0x101010u;
+    cc.draw();
+    // Change bottom two pixels to (0x0E0E0E, 0x121212) -> 2-color cluster averages to 0x101010!
+    // Wait: 3 distinct colors triggers clustering; (0x00,0x00) and (0x0E,0x12) -> avg(0x0E,0x12)=0x10!
+    cc.buffer[cc.width] = 0x0E0E0Eu; cc.buffer[cc.width + 1] = 0x121212u;
+    cc.draw();
+    assert(cc.output_buf == "\x1b[?2026h\x1b[?2026l");
+
+    // Terminal scroll pre-compensation (DCH / SU) shifts prev_buffer & emits scroll prefix
+    Screen sc;
+    sc.width = 20; sc.height = 12; // 10x6 cells
+    sc.clear();
+    for (int y = 0; y < sc.height; ++y)
+        for (int x = 0; x < sc.width; ++x)
+            sc.buffer[(size_t)y * (size_t)sc.width + (size_t)x] = (x >= 4 && x < 12) ? 0xAABBCCu : 0x102030u;
+    sc.draw();
+    // Shift content left by 2 cells (4 pixels) and up by 1 cell (2 pixels)
+    std::vector<Color> shifted(sc.buffer.size(), 0x445566u);
+    for (int y = 0; y < sc.height - 2; ++y)
+        for (int x = 0; x < sc.width - 4; ++x)
+            shifted[(size_t)y * (size_t)sc.width + (size_t)x] =
+                sc.buffer[(size_t)(y + 2) * (size_t)sc.width + (size_t)(x + 4)];
+    sc.buffer.swap(shifted);
+    std::string sprefix;
+    assert(sc.apply_terminal_scroll(-2, -1, sprefix));
+    assert(sprefix.find("\x1b[1S") != std::string::npos);
+    assert(sprefix.find("2P") != std::string::npos);
+    sc.draw();
+    // Interior cells matched via shifted prev_buffer, so only the exposed right/bottom border is redrawn
+    assert(sc.output_buf.find("\x1b[1;1H") == std::string::npos);
+
+    // Motion flow estimation: horizontal pan produces high consensus and exact shift; forward zoom produces low consensus
+    Screen mf;
+    mf.width = 160; mf.height = 80;
+    mf.z_buffer.assign(160 * 80, 0.1f); // z = 10 everywhere
+    // Translate camera right by +2.0m -> points move left in view space (x' = x - 2)
+    Mat4 pan_mat(Vec4(1, 0, 0, -2.0f), Vec4(0, 1, 0, 0), Vec4(0, 0, 1, 0), Vec4(0, 0, 0, 1));
+    auto flow_pan = mf.estimate_motion_flow(pan_mat, 80.0f, 80.0f, 80.0f, 80.0f, 160, 80, 2, 2);
+    assert(flow_pan.consensus > 0.9f);
+    assert(std::fabs(flow_pan.med_dx_px - (-16.0f)) < 0.1f); // -2/10 * 80 = -16px
+    assert(std::fabs(flow_pan.med_dy_px) < 0.1f);
+
+    // Forward zoom (z' = z - 4 -> z = 6): radial expansion has low consensus around median (0, 0)
+    Mat4 zoom_mat(Vec4(1, 0, 0, 0), Vec4(0, 1, 0, 0), Vec4(0, 0, 1, -4.0f), Vec4(0, 0, 0, 1));
+    auto flow_zoom = mf.estimate_motion_flow(zoom_mat, 80.0f, 80.0f, 80.0f, 80.0f, 160, 80, 2, 2);
+    assert(flow_zoom.consensus < 0.4f && flow_zoom.mean_speed_cells > 5.0f);
+
+    // Adaptive encode level: downsamples 2x2 -> 1x2 / 1x1 without changing resolution or emitting \x1b[2J
+    Screen ad;
+    ad.width = 16; ad.height = 8;
+    ad.clear();
+    ad.buffer[0] = 0x200000u; ad.buffer[1] = 0x200000u;
+    ad.buffer[ad.width] = 0x000040u; ad.buffer[ad.width + 1] = 0x000040u;
+    ad.adaptive_encode_level = 2; // full-block avg4 = 0x100020
+    ad.draw();
+    assert(ad.output_buf.find("48;2;16;0;32m") != std::string::npos);
+    ad.adaptive_encode_level = 0; // resharpen to quarter-block without \x1b[2J clear!
+    ad.draw();
+    assert(ad.output_buf.find("\x1b[2J") == std::string::npos);
+    assert(ad.output_buf.find("\xE2\x96\x80") != std::string::npos); // ▀ sharpens cell 0
+
+    // Protocol switch at same dimensions does not emit \x1b[2J
+    ad.protocol = TerminalProtocol::AnsiHalf;
+    ad.draw();
+    assert(ad.output_buf.find("\x1b[2J") == std::string::npos);
+    assert(ad.output_buf.find("\x1b[?2026h\x1b[H") != std::string::npos);
 }

@@ -10,7 +10,10 @@ A **single-header C++20** 3D render engine that renders directly to the terminal
 - **Lighting** — linear-light Blinn-Phong, PBR, image-based lighting and multi-light cubemap shadows and optional SSAO
 - **Triangle rasterization** — top-left coverage with perspective-correct interpolation
 - **Z-buffer** — per-pixel depth test + hierarchical Z-buffer (Hi-Z) occlusion culling
-- **OBJ + MTL loader** — Wavefront `.obj` with material library support
+- **OBJ + MTL & glTF 2.0 loader** — Wavefront `.obj`/`.mtl` (with texture map binding) and `.gltf`/`.glb` PBR scenes
+- **Image formats** — built-in PNG, BMP, TGA, and PPM/PGM texture decoders
+- **Terminal backends** — ANSI quarter-block (default), half-block (`--half`), full-block (`--full`), Sixel (`--sixel`), and Kitty Graphics Protocol (`--kitty`)
+- **Input & Events** — `InputState` / `Event` polling API (`poll_events()`, `poll_event()`, `is_key_pressed()`) alongside FPS `controller()`
 - **FPS camera** — WASD + QE movement, mouse look
 - **2D overlay** — Layer2D with 3×5 bitmap font for UI/HUD
 - **Rubik's Cube demo** — optional helper in `example/rubik_cube.h` (call `control` on the instance)
@@ -131,6 +134,11 @@ cmake -B build
 cmake --build build
 ```
 
+When Python 3 is available, CMake automatically amalgamates the modular sources
+under `src/engine/` into the single-header `include/render_engine.h` via
+`scripts/amalgamate.py` before compiling. You can verify header sync manually
+with `python scripts/amalgamate.py --check`.
+
 Use `-DENABLE_AVX2=OFF` on CPUs without AVX2/FMA. For MinGW GCC, the CMake
 build checks for unaligned vector moves and configures stack realignment. Unoptimized or unconfigured MinGW builds
 use the SSE2 fallback. Define `RENDER_ENGINE_DISABLE_SIMD` for scalar rendering.
@@ -150,6 +158,9 @@ require these files. Run `VillageDemo --bench` from the repository root to
 measure rendering without terminal encoding or output.
 Both the interactive scene and `--bench` enable SSAO by default. Pass `--no-ssao`
 to disable it. The benchmark reports `ssao` separately in ms.
+Pass `--sixel`, `--kitty`, `--half`, `--full`, `--quarter`, or `--auto-protocol`
+to switch terminal output modes, and `--adaptive` to enable motion-adaptive
+ANSI block encoding.
 
 ## Examples
 

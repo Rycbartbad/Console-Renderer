@@ -43,21 +43,47 @@ endif()
 # ── Single-header render engine ───────────────────────────────────
 # Include this header in your project. Define RENDER_ENGINE_IMPLEMENTATION
 # in exactly ONE translation unit before including it.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+file(GLOB ENGINE_MODULE_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/*.hpp")
+set(AMALGAMATED_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/include/render_engine.h")
+if(Python3_Interpreter_FOUND AND ENGINE_MODULE_FILES)
+    add_custom_command(
+        OUTPUT "${AMALGAMATED_HEADER}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/amalgamate.py"
+        DEPENDS ${ENGINE_MODULE_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/amalgamate.py"
+        COMMENT "Amalgamating src/engine/*.hpp into include/render_engine.h"
+        VERBATIM
+    )
+    add_custom_target(amalgamate_header DEPENDS "${AMALGAMATED_HEADER}")
+endif()
 
 # Main executable (stress test scene)
 add_executable(Project src/main.cpp)
 
 target_include_directories(Project PRIVATE include)
 target_link_libraries(Project PRIVATE Threads::Threads ${WIN32_LIBS})
+if(TARGET amalgamate_header)
+    add_dependencies(Project amalgamate_header)
+endif()
 
 add_executable(VillageDemo EXCLUDE_FROM_ALL src/village_demo.cpp)
 target_include_directories(VillageDemo PRIVATE include)
 target_link_libraries(VillageDemo PRIVATE Threads::Threads ${WIN32_LIBS})
+if(TARGET amalgamate_header)
+    add_dependencies(VillageDemo amalgamate_header)
+endif()
 
 option(BUILD_TESTING "Build renderer regression tests" OFF)
 if(BUILD_TESTING)
     enable_testing()
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME amalgamate_check
+                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/amalgamate.py" --check)
+    endif()
     add_library(test_engine STATIC tests/engine.cpp)
+    if(TARGET amalgamate_header)
+        add_dependencies(test_engine amalgamate_header)
+    endif()
     target_include_directories(test_engine PUBLIC include)
     target_link_libraries(test_engine PUBLIC Threads::Threads ${WIN32_LIBS})
     if(MSVC)

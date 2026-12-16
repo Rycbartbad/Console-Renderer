@@ -533,8 +533,10 @@ static void setup_renderer(Renderer& r, const std::vector<Mesh>& chunks, const s
 
 int main(int argc, char** argv) {
     bool bench_mode = false, ssao = true;
+    bool adaptive_ansi = false, scroll_comp = false;
     int ansi_tolerance = 4;
     double duration_sec = 0.0;
+    TerminalProtocol proto = TerminalProtocol::Ansi;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--bench") == 0) bench_mode = true;
         else if (strcmp(argv[i], "--ssao") == 0) ssao = true;
@@ -542,6 +544,16 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--ansi-tolerance") == 0 && i + 1 < argc)
             ansi_tolerance = std::clamp(std::atoi(argv[++i]), 0, 32);
         else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) duration_sec = atof(argv[++i]);
+        else if (strcmp(argv[i], "--sixel") == 0) proto = TerminalProtocol::Sixel;
+        else if (strcmp(argv[i], "--kitty") == 0) proto = TerminalProtocol::Kitty;
+        else if (strcmp(argv[i], "--ansi") == 0 || strcmp(argv[i], "--quarter") == 0) proto = TerminalProtocol::Ansi;
+        else if (strcmp(argv[i], "--half") == 0 || strcmp(argv[i], "--ansi-half") == 0) proto = TerminalProtocol::AnsiHalf;
+        else if (strcmp(argv[i], "--full") == 0 || strcmp(argv[i], "--ansi-full") == 0) proto = TerminalProtocol::AnsiFull;
+        else if (strcmp(argv[i], "--auto-protocol") == 0) proto = Renderer::detect_terminal_protocol();
+        else if (strcmp(argv[i], "--adaptive") == 0) adaptive_ansi = true;
+        else if (strcmp(argv[i], "--no-adaptive") == 0) adaptive_ansi = false;
+        else if (strcmp(argv[i], "--scroll-comp") == 0) scroll_comp = true;
+        else if (strcmp(argv[i], "--no-scroll-comp") == 0) scroll_comp = false;
     }
 
     auto t_load0 = std::chrono::high_resolution_clock::now();
@@ -647,6 +659,9 @@ int main(int argc, char** argv) {
     setup_renderer(r, chunks, sky);
     r.set_ssao(ssao, 5.0f, 1.35f);
     r.set_ansi_tolerance(ansi_tolerance);
+    r.set_terminal_protocol(proto);
+    r.set_adaptive_ansi(adaptive_ansi);
+    r.set_scroll_compensation(scroll_comp);
     r.set_skip_busy_frames(true);
     r.toggle_fps();
     r.launch();
