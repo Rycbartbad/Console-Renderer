@@ -22,6 +22,7 @@ using render_engine::Tile;
 using render_engine::ID;
 using render_engine::AA;
 using render_engine::TerminalProtocol;
+using render_engine::DebugView;
 using render_engine::Cell;
 using render_engine::Stopwatch;
 using render_engine::Key;

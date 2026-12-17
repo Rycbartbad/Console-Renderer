@@ -239,4 +239,71 @@ int main() {
     ad.draw();
     assert(ad.output_buf.find("\x1b[2J") == std::string::npos);
     assert(ad.output_buf.find("\x1b[?2026h\x1b[H") != std::string::npos);
+
+    // Architectural two-plane separation: Overlay plane stays crisp quarter-block & exact RGB
+    // even when adaptive_encode_level == 2 (AnsiFull) and ansi_tolerance > 0 degrade Scene cells.
+    Screen ov;
+    ov.width = 16; ov.height = 8;
+    ov.clear();
+    // Scene cell (col=1): mixed colors -> downsampled to avg4 solid space under adaptive=2
+    ov.buffer[2] = 0x200000u; ov.buffer[3] = 0x200000u;
+    ov.buffer[ov.width + 2] = 0x000040u; ov.buffer[ov.width + 3] = 0x000040u;
+    // Overlay pixel at cell (col=0) top-left subpixel only -> crisp ▘ (mask=1) with exact RGB!
+    ov.set_overlay_pixel(0, 0, 0xF0F4F8u);
+    ov.adaptive_encode_level = 2;
+    ov.ansi_tolerance = 16;
+    ov.draw();
+    assert(ov.output_buf.find("\xE2\x96\x98") != std::string::npos); // ▘ crisp overlay cell!
+    assert(ov.output_buf.find("38;2;240;244;248") != std::string::npos); // exact UI fg!
+    assert(ov.output_buf.find("48;2;16;0;32m") != std::string::npos);    // scene col=1 still degraded!
+    // Scene buffer must remain completely untouched by UI overlay in Console presenter path
+    assert(ov.buffer[0] == 0u);
+    // Clearing overlay cleanly restores underlying Scene pixel on next frame
+    ov.clear_overlay();
+    ov.draw();
+    assert(ov.output_buf.find("\xE2\x96\x98") == std::string::npos);
+
+    // Layer2D composited onto Screen Overlay plane + flatten_overlay_to_buffer (Offscreen contract)
+    Screen lscr;
+    lscr.width = 16; lscr.height = 8;
+    lscr.clear();
+    std::fill(lscr.buffer.begin(), lscr.buffer.end(), 0x102030u);
+    Layer2D ui(16, 8);
+    ui.set_cell(4, 2, ' ', Vec3(255, 255, 255), Vec3(220, 40, 60));
+    ui.composite_overlay(lscr);
+    assert(lscr.has_overlay && lscr.buffer[(size_t)2 * 16 + 4] == 0x102030u);
+    lscr.flatten_overlay_to_buffer();
+    assert(lscr.buffer[(size_t)2 * 16 + 4] == pack_color(Vec3(220, 40, 60)));
+
+    // Aspect-compensated Layer2D border & line stroke width under ANSI (1:2 pixel aspect)
+    Layer2D ansi_ui(16, 8);
+    ansi_ui.set_stroke_for(TerminalProtocol::Ansi, 1);
+    assert(ansi_ui.stroke_x() == 2 && ansi_ui.stroke_y() == 1);
+    ansi_ui.draw_border(0.0f, 0.0f, 1.0f, 1.0f, Vec3(255, 255, 255));
+    // Left edge is 2px thick, interior starts at x=2, top/bottom edges are 1px thick
+    assert(!ansi_ui.cell(0, 3).transparent && !ansi_ui.cell(1, 3).transparent && ansi_ui.cell(2, 3).transparent);
+    assert(!ansi_ui.cell(14, 3).transparent && !ansi_ui.cell(15, 3).transparent && ansi_ui.cell(13, 3).transparent);
+    assert(!ansi_ui.cell(8, 0).transparent && ansi_ui.cell(8, 1).transparent);
+    assert(!ansi_ui.cell(8, 7).transparent && ansi_ui.cell(8, 6).transparent);
+    ansi_ui.clear();
+    ansi_ui.draw_line(0.5f, 0.25f, 0.5f, 0.75f, Vec3(255, 0, 0)); // vertical line at x=8 -> 2px wide
+    assert(!ansi_ui.cell(7, 4).transparent && !ansi_ui.cell(8, 4).transparent && ansi_ui.cell(9, 4).transparent);
+    ansi_ui.set_stroke_for(TerminalProtocol::Sixel, 1);
+    assert(ansi_ui.stroke_x() == 1 && ansi_ui.stroke_y() == 1);
+
+    // Low-contrast 2x2 collapse + tolerant prev_cells cache skipping + adaptive_tol_boost without \x1b[2J
+    Screen comp;
+    comp.width = 16; comp.height = 8;
+    comp.clear();
+    comp.ansi_tolerance = 4;
+    comp.buffer[0] = 0x404040u; comp.buffer[1] = 0x404040u;
+    comp.buffer[comp.width] = 0x484848u; comp.buffer[comp.width + 1] = 0x484848u; // contrast=8 <= solid_tol(10)
+    comp.draw();
+    assert(comp.output_buf.find("48;2;68;68;68m") != std::string::npos); // collapsed to exact avg4 (0x44)
+    comp.buffer[0] = 0x424242u; comp.buffer[1] = 0x424242u;
+    comp.buffer[comp.width] = 0x464646u; comp.buffer[comp.width + 1] = 0x464646u; // still 0x44 avg4 / within tol
+    comp.adaptive_tol_boost = 2; // dynamic boost must NOT emit \x1b[2J
+    comp.draw();
+    assert(comp.output_buf.find("\x1b[2J") == std::string::npos);
+    assert(comp.output_buf == "\x1b[?2026h\x1b[?2026l");
 }

@@ -113,15 +113,24 @@ lerp(const T& a, const T& b, float t) {
     return a + (b - a) * t;
 }
 
-// Fast inverse sqrt (one Newton iteration, ~4x faster than 1/sqrtf)
+// Fast inverse sqrt (SSE2 rsqrt + Newton step matches AVX2 rsqrt_nr full-float precision)
 [[nodiscard]] inline float
 fast_rsqrt(float x) {
+#if RENDER_ENGINE_HAS_SSE2
+    const __m128 vx = _mm_set_ss(x);
+    const __m128 vy = _mm_rsqrt_ss(vx);
+    const __m128 vhalf = _mm_mul_ss(_mm_set_ss(0.5f), vx);
+    const __m128 vres = _mm_mul_ss(vy, _mm_sub_ss(_mm_set_ss(1.5f), _mm_mul_ss(vhalf, _mm_mul_ss(vy, vy))));
+    return _mm_cvtss_f32(vres);
+#else
     float h = 0.5f * x;
     uint32_t i = std::bit_cast<uint32_t>(x);
     i = 0x5f3759df - (i >> 1);
     x = std::bit_cast<float>(i);
     x *= (1.5f - h * x * x);
+    x *= (1.5f - h * x * x);
     return x;
+#endif
 }
 
 [[nodiscard]] inline int
@@ -2600,19 +2609,37 @@ class InputState {
     void feed_key(Key k, bool is_down, char ch = 0) { feed_key((int)k, is_down, ch); }
 
     void feed_key(int key, bool is_down, char ch = 0) {
-        int idx = normalize_key(key);
+        feed_raw_key(normalize_key(key), is_down, ch);
+    }
+
+    // Feed an unnormalized virtual-key / slot index directly (used by Win32 VK polling
+    // so VK_NUMPAD1..VK_F11 [97..122] never collide with normalized ASCII 'a'..'z').
+    void feed_raw_key(int idx, bool is_down, char ch = 0) {
         if (idx < 0 || idx >= MAX_KEYS) return;
         const bool was_down = down[idx];
         if (is_down && !was_down) {
             down[idx] = true;
-            pressed[idx] = true;
-            Event ev;
-            ev.type = (idx >= (int)Key::MouseLeft) ? EventType::MouseDown : EventType::KeyDown;
-            ev.key = idx;
-            ev.ch = ch;
-            ev.x = mouse_x;
-            ev.y = mouse_y;
-            events.push_back(ev);
+            bool allow_press = true;
+            if (debounce_ms_val > 0) {
+                const auto now = std::chrono::steady_clock::now();
+                const auto prev = last_keydown[idx];
+                if (prev != std::chrono::steady_clock::time_point{} &&
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - prev).count() < debounce_ms_val) {
+                    allow_press = false;
+                } else {
+                    last_keydown[idx] = now;
+                }
+            }
+            if (allow_press) {
+                pressed[idx] = true;
+                Event ev;
+                ev.type = (idx >= (int)Key::MouseLeft) ? EventType::MouseDown : EventType::KeyDown;
+                ev.key = idx;
+                ev.ch = ch;
+                ev.x = mouse_x;
+                ev.y = mouse_y;
+                events.push_back(ev);
+            }
         } else if (!is_down && was_down) {
             down[idx] = false;
             released[idx] = true;
@@ -2624,6 +2651,9 @@ class InputState {
             events.push_back(ev);
         }
     }
+
+    void set_debounce_ms(int ms) { debounce_ms_val = ms > 0 ? ms : 0; }
+    [[nodiscard]] int debounce_ms() const { return debounce_ms_val; }
 
     void feed_mouse_pos(int x, int y) {
         if (!has_mouse) {
@@ -2675,17 +2705,17 @@ class InputState {
 #ifdef _WIN32
         if (!platform::console_has_focus()) {
             for (int i = 0; i < MAX_KEYS; ++i)
-                if (down[i]) feed_key(i, false);
+                if (down[i]) feed_raw_key(i, false);
             has_mouse = false;
             return;
         }
-        feed_key((int)Key::MouseLeft, (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
-        feed_key((int)Key::MouseRight, (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
-        feed_key((int)Key::MouseMiddle, (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+        feed_raw_key((int)Key::MouseLeft, (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+        feed_raw_key((int)Key::MouseRight, (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+        feed_raw_key((int)Key::MouseMiddle, (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
         for (int vk = 8; vk < 256; ++vk) {
             const bool is_down = (GetAsyncKeyState(vk) & 0x8000) != 0;
             char ch = (vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9') || vk == ' ' ? (char)vk : 0;
-            feed_key(vk, is_down, ch);
+            feed_raw_key(vk, is_down, ch);
         }
         POINT p{};
         if (GetCursorPos(&p)) feed_mouse_pos((int)p.x, (int)p.y);
@@ -2799,6 +2829,8 @@ class InputState {
     bool down[MAX_KEYS]{};
     bool pressed[MAX_KEYS]{};
     bool released[MAX_KEYS]{};
+    int debounce_ms_val = 0;
+    std::chrono::steady_clock::time_point last_keydown[MAX_KEYS]{};
     int mouse_x = 0, mouse_y = 0;
     int mouse_dx = 0, mouse_dy = 0;
     bool has_mouse = false;
@@ -2908,7 +2940,13 @@ class Screen {
     static Vec2f halton_jitter(int index);
     static Vec2 halton_sequence(int index);
     std::string output_buf;
-    std::vector<Color> buffer;
+    std::vector<Color> buffer;         // 3D Scene framebuffer (0x00RRGGBB)
+    std::vector<Color> overlay_buffer; // Independent UI/Overlay plane (0 = transparent, 0xFF000000|rgb = opaque)
+    std::vector<uint8_t> overlay_row_active; // Per-console-row activity flag (width/2 x height/2 grid)
+    bool has_overlay = false;
+    void clear_overlay();
+    void set_overlay_pixel(int x, int y, Color rgb);
+    void flatten_overlay_to_buffer();
     std::vector<float> z_buffer;
     // Optional per-tile visibility attachment. Write only lanes that actually
     // committed depth, so transparent texels cannot steal motion from behind.
@@ -2928,6 +2966,7 @@ class Screen {
     int width = 0, height = 0;
     int color_diff_threshold = 0;
     int ansi_tolerance = 0; // Max per-channel deviation from a computed foreground/background color.
+    int adaptive_tol_boost = 0; // Transient adaptive encoder tolerance (does not force \x1b[2J clear).
     int adaptive_encode_level = 0; // 0 = quarter (2x2), 1 = half-block (1x2), 2 = full-block (1x1) without changing resolution
     TerminalProtocol protocol = TerminalProtocol::Ansi;
     bool SSAA = false, show_fps = false;
@@ -2946,13 +2985,16 @@ class Screen {
     bool prepare_draw(bool* out_clear = nullptr);
     std::vector<char> draw_scratch;
     std::vector<EncodedCell> prev_cells;
+    std::vector<Color> prev_overlay_buffer;
+    std::vector<uint8_t> prev_overlay_row_active;
+    bool prev_has_overlay = false;
     int prev_width = 0, taa_width = 0, prev_tolerance = 0, prev_encode_level = 0;
     TerminalProtocol prev_protocol = TerminalProtocol::Ansi;
     std::vector<Color> taa_history, aa_scratch;
     std::vector<float> taa_depth;
     std::vector<Vec2f> velocity;
     template<class RunRows>
-    void resolve_taa(const Mat4* current_to_previous, float fx, float fy, Vec2f jitter, Vec2f previous_jitter, RunRows run);
+    void resolve_taa(const Mat4* current_to_previous, float fx, float fy, Vec2f jitter, Vec2f previous_jitter, RunRows run, bool skip_history_blend = false);
     int taa_frame_count = 0;
 };
 
@@ -3414,6 +3456,11 @@ class Layer2D {
     void set_visible(bool v) { m_visible = v; }
     bool visible() const { return m_visible; }
     void clear(Vec3 bg = Vec3(0, 0, 0));
+    // Stroke size (in layer pixels) used by draw_border, draw_line, and Button borders.
+    void set_stroke(int sx, int sy);
+    void set_stroke_for(TerminalProtocol proto, int base = 1);
+    int stroke_x() const { return m_stroke_x; }
+    int stroke_y() const { return m_stroke_y; }
     // Pixel coordinates: space paints bg; a character anchors a 3x5 bitmap at (x,y).
     void set_cell(int x, int y, char ch, Vec3 fg = Vec3(255, 255, 255), Vec3 bg = Vec3(0, 0, 0));
     void fill_rect(float nx, float ny, float nw, float nh, Vec3 bg);
@@ -3428,12 +3475,14 @@ class Layer2D {
     const Cell& cell(int x, int y) const { return m_cells[(size_t)x + (size_t)y * m_width]; }
     Cell& cell(int x, int y) { return m_cells[(size_t)x + (size_t)y * m_width]; }
     void composite_to(std::vector<Color>& target, int tw, int th) const;
+    void composite_overlay(Screen& target) const;
 
   private:
     friend class Button;
     friend class Label;
     void text_pixels(int x, int y, const std::string& text, Vec3 fg, const Vec3* bg, int size, int right, int bottom);
     int m_width, m_height, m_z;
+    int m_stroke_x = 1, m_stroke_y = 1;
     bool m_visible = true;
     std::vector<Cell> m_cells;
 };
@@ -3519,6 +3568,15 @@ class TUI {
 // ============================================================
 //  Renderer — main engine API
 // ============================================================
+enum class DebugView {
+    Shaded = 0,   // Standard lit PBR + postprocessing
+    Depth,        // Linearized inverse-Z depth heatmap
+    SSAO,         // Real ambient occlusion visibility buffer
+    Motion,       // TAA per-pixel optical flow vectors
+    Edges,        // Depth-gradient geometric silhouettes
+    ShadowMap,    // Light 0 unwrapped cubemap depth cross
+};
+
 class Renderer {
   public:
     enum class Output { Console, Offscreen };
@@ -3537,6 +3595,7 @@ class Renderer {
 
     void set_camera_pos(const Vec4& pos);
     void set_aa(AA mode);
+    [[nodiscard]] AA get_aa() const { return aa_mode; }
     void set_async_io(bool enabled);
     // Interactive mode: when a frame is queued, skip presentation, not rendering.
     // The default remains lossless for callers that need every submitted frame.
@@ -3558,6 +3617,8 @@ class Renderer {
         adaptive_ansi_enabled = enabled;
         if (!enabled) {
             screen.adaptive_encode_level = 0;
+            screen.adaptive_tol_boost = 0;
+            screen.color_diff_threshold = base_color_threshold;
             smooth_motion_cps = 0.0f;
         }
     }
@@ -3585,8 +3646,18 @@ class Renderer {
     void set_ibl(bool enabled, float intensity = 1.0f);
     void set_ibl_environment(std::shared_ptr<EnvironmentIBL> env);
     void set_exposure(float exposure);
+    void set_debug_view(DebugView view) { debug_view_mode = view; }
+    [[nodiscard]] DebugView debug_view() const { return debug_view_mode; }
     void toggle_fps();
     void set_hud_text(std::string text) { hud_text = std::move(text); }
+    void add_layer(const Layer2D* layer) {
+        if (layer && std::find(overlay_layers.begin(), overlay_layers.end(), layer) == overlay_layers.end())
+            overlay_layers.push_back(layer);
+    }
+    void remove_layer(const Layer2D* layer) {
+        overlay_layers.erase(std::remove(overlay_layers.begin(), overlay_layers.end(), layer), overlay_layers.end());
+    }
+    void clear_layers() { overlay_layers.clear(); }
     void set_target_fps(int fps);
     void set_thread_count(int total_threads);
     int get_thread_count() const { return num_threads + 1; }
@@ -3668,6 +3739,7 @@ class Renderer {
     void hiz_clear();
     bool hiz_test(float cx, float cy, float cz, float radius) const;
     void composite_layers();
+    void apply_debug_view();
 
     const Output output;
     Camera camera;
@@ -3794,6 +3866,10 @@ class Renderer {
     std::vector<const Vec4*> moving_positions;
     uint64_t previous_layout = 0;
     bool track_motion = false;
+    bool taa_relit = false;
+    int taa_static_frames = 0;
+    std::vector<Vec2f> motion_vis_buf;
+    std::chrono::steady_clock::time_point motion_vis_time{};
     Vec4 prev_cam_pos{ 1e9f, 1e9f, 1e9f, 1 };
     float prev_cam_ax = 1e9f, prev_cam_ay = 1e9f;
     bool scroll_compensation_enabled = false;
@@ -3870,6 +3946,8 @@ class Renderer {
     float hdr_exposure = 1.0f;
     std::shared_ptr<EnvironmentIBL> ibl_env = nullptr;
     std::string hud_text;
+    std::vector<const Layer2D*> overlay_layers;
+    DebugView debug_view_mode{ DebugView::Shaded };
     bool profiling_enabled = false;
     FrameProfile last_profile{};
     int m_target_fps = 0;
@@ -5923,6 +6001,45 @@ Screen::clear() {
     const size_t count = width > 0 && height > 0 ? (size_t)width * (size_t)height : 0;
     buffer.assign(count, 0);
     z_buffer.assign(count, 0);
+    clear_overlay();
+}
+
+void
+Screen::clear_overlay() {
+    if (!overlay_buffer.empty())
+        std::fill(overlay_buffer.begin(), overlay_buffer.end(), 0);
+    if (!overlay_row_active.empty())
+        std::fill(overlay_row_active.begin(), overlay_row_active.end(), 0);
+    has_overlay = false;
+}
+
+void
+Screen::set_overlay_pixel(int x, int y, Color rgb) {
+    if (x < 0 || x >= width || y < 0 || y >= height)
+        return;
+    const size_t pc = (size_t)width * (size_t)height;
+    if (overlay_buffer.size() != pc)
+        overlay_buffer.assign(pc, 0);
+    const size_t rows = (size_t)(height / 2);
+    if (overlay_row_active.size() != rows)
+        overlay_row_active.assign(rows, 0);
+    overlay_buffer[(size_t)y * (size_t)width + (size_t)x] = 0xFF000000u | (rgb & 0xFFFFFFu);
+    has_overlay = true;
+    const size_t cy = (size_t)(y >> 1);
+    if (cy < rows)
+        overlay_row_active[cy] = 1;
+}
+
+void
+Screen::flatten_overlay_to_buffer() {
+    if (!has_overlay || overlay_buffer.size() != buffer.size())
+        return;
+    const size_t n = buffer.size();
+    for (size_t i = 0; i < n; ++i) {
+        const Color ov = overlay_buffer[i];
+        if (ov & 0xFF000000u)
+            buffer[i] = ov & 0xFFFFFFu;
+    }
 }
 
 struct U8AnsiLut {
@@ -6080,7 +6197,7 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
             emit_bg(bg);
         }
     };
-    const int tolerance = std::clamp(ansi_tolerance, 0, 32);
+    const int tolerance = std::clamp(ansi_tolerance + adaptive_tol_boost, 0, 32);
     auto near_color = [](Color a, Color b, int limit) {
         if (a == b) return true;
         if (!limit || b > 0xffffffu) return false;
@@ -6116,13 +6233,25 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
                (Color)((sb * 21846) >> 16);
     };
     const bool use_cell_cache = (prev_cells.size() == (size_t)cols * (size_t)(height / 2));
+    const bool ov_cur = has_overlay && overlay_buffer.size() == (size_t)w * (size_t)height;
+    const bool ov_prev = !full && prev_has_overlay && prev_overlay_buffer.size() == (size_t)w * (size_t)height;
     auto cell_is_solid = [](const EncodedCell& e) { return e.mask == 0 || e.mask == 15; };
     auto cell_solid_color = [](const EncodedCell& e) { return e.mask == 0 ? e.bg : e.fg; };
-    auto cell_matches = [&](const EncodedCell& a, const EncodedCell& b) {
+    auto cell_matches_tol = [&](const EncodedCell& a, const EncodedCell& b, int limit) {
         if (b.mask == 255) return false;
         if (cell_is_solid(a) && cell_is_solid(b))
-            return cell_solid_color(a) == cell_solid_color(b);
-        return a.mask == b.mask && a.fg == b.fg && a.bg == b.bg;
+            return near_color(cell_solid_color(a), cell_solid_color(b), limit);
+        if (a.mask == b.mask)
+            return near_color(a.fg, b.fg, limit) && near_color(a.bg, b.bg, limit);
+        if (a.mask == (uint8_t)(b.mask ^ 15))
+            return near_color(a.fg, b.bg, limit) && near_color(a.bg, b.fg, limit);
+        return false;
+    };
+    auto avg4_color = [](Color c0, Color c1, Color c2, Color c3) -> Color {
+        const int r = (int)((c0 >> 16) & 0xFF) + (int)((c1 >> 16) & 0xFF) + (int)((c2 >> 16) & 0xFF) + (int)((c3 >> 16) & 0xFF);
+        const int g = (int)((c0 >> 8) & 0xFF) + (int)((c1 >> 8) & 0xFF) + (int)((c2 >> 8) & 0xFF) + (int)((c3 >> 8) & 0xFF);
+        const int b = (int)(c0 & 0xFF) + (int)(c1 & 0xFF) + (int)(c2 & 0xFF) + (int)(c3 & 0xFF);
+        return ((Color)(r >> 2) << 16) | ((Color)(g >> 2) << 8) | (Color)(b >> 2);
     };
 
     const bool resharpen = !full && (adaptive_encode_level < prev_encode_level);
@@ -6135,7 +6264,19 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
         const Color* bottom = top + w;
         Color* old_top = prev_buffer.size() == buffer.size() ? prev_buffer.data() + offset : nullptr;
         Color* old_bottom = old_top ? old_top + w : nullptr;
-        if (!full && !resharpen && std::memcmp(top, old_top, (size_t)w * 2 * sizeof(Color)) == 0) continue;
+        const bool row_ov_now = ov_cur && (size_t)y < overlay_row_active.size() && overlay_row_active[(size_t)y] != 0;
+        const bool row_ov_prev = ov_prev && (size_t)y < prev_overlay_row_active.size() && prev_overlay_row_active[(size_t)y] != 0;
+        const Color* ov_top = row_ov_now ? overlay_buffer.data() + offset : nullptr;
+        const Color* ov_bot = ov_top ? ov_top + w : nullptr;
+        Color* old_ov_top = prev_overlay_buffer.size() == buffer.size() ? prev_overlay_buffer.data() + offset : nullptr;
+        Color* old_ov_bot = old_ov_top ? old_ov_top + w : nullptr;
+
+        if (!full && !resharpen && old_top && std::memcmp(top, old_top, (size_t)w * 2 * sizeof(Color)) == 0) {
+            if (!row_ov_now && !row_ov_prev) continue;
+            if (row_ov_now && row_ov_prev && old_ov_top &&
+                std::memcmp(ov_top, old_ov_top, (size_t)w * 2 * sizeof(Color)) == 0)
+                continue;
+        }
         int cursor = -1;
         auto position = [&](int col) {
             if (cursor == col) return;
@@ -6151,11 +6292,27 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
             }
             cursor = col;
         };
-        auto emit_solid_cells = [&](Color c, int col_begin, int run) {
+        auto emit_solid_raw_tol = [&](Color c, int run, int tol, Color& emitted_fg, Color& emitted_bg, uint8_t& emitted_mask) {
+            if (last_bg == c || (tol && near_color(c, last_bg, tol))) {
+                write_spans_raw(dst, run);
+                emitted_fg = 0u; emitted_bg = last_bg; emitted_mask = 0;
+            } else if (run <= 7 && (last_fg == c || (tol && near_color(c, last_fg, tol)))) {
+                for (int i = 0; i < run; ++i) {
+                    std::memcpy(dst, kQuadGlyphs[15], 4);
+                    dst += 3;
+                }
+                emitted_fg = last_fg; emitted_bg = 0u; emitted_mask = 15;
+            } else {
+                emit_bg(c);
+                write_spans_raw(dst, run);
+                emitted_fg = 0u; emitted_bg = c; emitted_mask = 0;
+            }
+        };
+        auto emit_solid_cells_tol = [&](Color c, int col_begin, int run, int tol) {
             if (full || !use_cell_cache) {
                 position(col_begin);
                 Color efg = 0, ebg = 0; uint8_t emask = 0;
-                emit_solid_raw(c, run, efg, ebg, emask);
+                emit_solid_raw_tol(c, run, tol, efg, ebg, emask);
                 cursor = col_begin + run;
                 if (use_cell_cache) {
                     EncodedCell ec{ efg, ebg, emask };
@@ -6167,35 +6324,34 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
             while (k < run) {
                 while (k < run) {
                     const EncodedCell& pc = prev_cells[row_cell_off + (size_t)(col_begin + k)];
-                    if (pc.mask != 255 && cell_is_solid(pc) && cell_solid_color(pc) == c) { ++k; continue; }
+                    if (pc.mask != 255 && cell_is_solid(pc) && near_color(cell_solid_color(pc), c, tol)) { ++k; continue; }
                     break;
                 }
                 if (k >= run) break;
                 int sub_b = k;
                 while (k < run) {
                     const EncodedCell& pc = prev_cells[row_cell_off + (size_t)(col_begin + k)];
-                    if (pc.mask != 255 && cell_is_solid(pc) && cell_solid_color(pc) == c) break;
+                    if (pc.mask != 255 && cell_is_solid(pc) && near_color(cell_solid_color(pc), c, tol)) break;
                     ++k;
                 }
                 int sub_run = k - sub_b;
                 position(col_begin + sub_b);
                 Color efg = 0, ebg = 0; uint8_t emask = 0;
-                emit_solid_raw(c, sub_run, efg, ebg, emask);
+                emit_solid_raw_tol(c, sub_run, tol, efg, ebg, emask);
                 cursor = col_begin + k;
                 EncodedCell ec{ efg, ebg, emask };
                 for (int j = sub_b; j < k; ++j) prev_cells[row_cell_off + (size_t)(col_begin + j)] = ec;
             }
         };
-        auto emit_quad = [&](int col, Color c0, Color c1, Color c2, Color c3) {
-            if (adaptive_encode_level >= 2) {
-                const int ar = (int)((c0 >> 16) & 0xFF) + (int)((c1 >> 16) & 0xFF) + (int)((c2 >> 16) & 0xFF) + (int)((c3 >> 16) & 0xFF);
-                const int ag = (int)((c0 >> 8) & 0xFF) + (int)((c1 >> 8) & 0xFF) + (int)((c2 >> 8) & 0xFF) + (int)((c3 >> 8) & 0xFF);
-                const int ab = (int)(c0 & 0xFF) + (int)(c1 & 0xFF) + (int)(c2 & 0xFF) + (int)(c3 & 0xFF);
-                const Color avg4 = ((Color)(ar >> 2) << 16) | ((Color)(ag >> 2) << 8) | (Color)(ab >> 2);
-                emit_solid_cells(avg4, col, 1);
+        auto emit_quad_ex = [&](int col, Color c0, Color c1, Color c2, Color c3, int enc_level, int tol) {
+            if (enc_level >= 2) {
+                emit_solid_cells_tol(avg4_color(c0, c1, c2, c3), col, 1, tol);
                 return;
             }
-            if (adaptive_encode_level == 1) {
+            const int solid_tol = (enc_level == 1)
+                ? std::max(24, tol * 3)
+                : (tol > 0 ? std::min(18, tol * 2 + 2) : 0);
+            if (enc_level == 1) {
                 Color fg = pack_avg((int)((c0 >> 16) & 0xFF) + (int)((c1 >> 16) & 0xFF),
                                     (int)((c0 >> 8) & 0xFF) + (int)((c1 >> 8) & 0xFF),
                                     (int)(c0 & 0xFF) + (int)(c1 & 0xFF), 2);
@@ -6203,15 +6359,15 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
                                     (int)((c2 >> 8) & 0xFF) + (int)((c3 >> 8) & 0xFF),
                                     (int)(c2 & 0xFF) + (int)(c3 & 0xFF), 2);
                 int mask = 3; // 0011: top two pixels (▀)
-                if (fg == bg || (tolerance && near_color(fg, bg, tolerance))) {
-                    emit_solid_cells(fg, col, 1);
+                if (fg == bg || (solid_tol && near_color(fg, bg, solid_tol))) {
+                    emit_solid_cells_tol(avg4_color(c0, c1, c2, c3), col, 1, tol);
                     return;
                 }
-                if (tolerance) {
-                    const bool keep_fg = near_color(fg, last_fg, tolerance);
-                    const bool keep_bg = near_color(bg, last_bg, tolerance);
-                    const bool flip_fg = near_color(fg, last_bg, tolerance);
-                    const bool flip_bg = near_color(bg, last_fg, tolerance);
+                if (tol) {
+                    const bool keep_fg = near_color(fg, last_fg, tol);
+                    const bool keep_bg = near_color(bg, last_bg, tol);
+                    const bool flip_fg = near_color(fg, last_bg, tol);
+                    const bool flip_bg = near_color(bg, last_fg, tol);
                     if (flip_fg + flip_bg > keep_fg + keep_bg) {
                         std::swap(fg, bg); mask ^= 15;
                         if (flip_bg) fg = last_fg;
@@ -6224,7 +6380,7 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
                     std::swap(fg, bg); mask ^= 15;
                 }
                 EncodedCell target{ fg, bg, (uint8_t)mask };
-                if (!full && use_cell_cache && cell_matches(target, prev_cells[row_cell_off + (size_t)col]))
+                if (!full && use_cell_cache && cell_matches_tol(target, prev_cells[row_cell_off + (size_t)col], tol))
                     return;
                 position(col);
                 emit_fg_bg(fg, bg);
@@ -6290,18 +6446,18 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
                 bg = pack_avg(br, bg_c, bb, bc);
             }
             if (fg == bg || mask == 0 || mask == 15) {
-                emit_solid_cells(mask ? fg : bg, col, 1);
+                emit_solid_cells_tol(mask ? fg : bg, col, 1, tol);
                 return;
             }
-            if (tolerance) {
-                if (near_color(fg, bg, tolerance)) {
-                    emit_solid_cells(fg, col, 1);
-                    return;
-                }
-                const bool keep_fg = near_color(fg, last_fg, tolerance);
-                const bool keep_bg = near_color(bg, last_bg, tolerance);
-                const bool flip_fg = near_color(fg, last_bg, tolerance);
-                const bool flip_bg = near_color(bg, last_fg, tolerance);
+            if (solid_tol && near_color(fg, bg, solid_tol)) {
+                emit_solid_cells_tol(avg4_color(c0, c1, c2, c3), col, 1, tol);
+                return;
+            }
+            if (tol) {
+                const bool keep_fg = near_color(fg, last_fg, tol);
+                const bool keep_bg = near_color(bg, last_bg, tol);
+                const bool flip_fg = near_color(fg, last_bg, tol);
+                const bool flip_bg = near_color(bg, last_fg, tol);
                 if (flip_fg + flip_bg > keep_fg + keep_bg) {
                     std::swap(fg, bg); mask ^= 15;
                     if (flip_bg) fg = last_fg;
@@ -6314,7 +6470,7 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
                 std::swap(fg, bg); mask ^= 15;
             }
             EncodedCell target{ fg, bg, (uint8_t)mask };
-            if (!full && use_cell_cache && cell_matches(target, prev_cells[row_cell_off + (size_t)col]))
+            if (!full && use_cell_cache && cell_matches_tol(target, prev_cells[row_cell_off + (size_t)col], tol))
                 return;
             position(col);
             emit_fg_bg(fg, bg);
@@ -6322,6 +6478,12 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
             dst += 3;
             cursor = col + 1;
             if (use_cell_cache) prev_cells[row_cell_off + (size_t)col] = target;
+        };
+        auto emit_quad = [&](int col, Color c0, Color c1, Color c2, Color c3) {
+            emit_quad_ex(col, c0, c1, c2, c3, adaptive_encode_level, tolerance);
+        };
+        auto emit_solid_cells = [&](Color c, int col_begin, int run) {
+            emit_solid_cells_tol(c, col_begin, run, tolerance);
         };
         auto dirty_mask = [&](int start, int count) {
             uint32_t bits = 0;
@@ -6375,7 +6537,41 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
                 std::memcpy(old_bottom + 2*first, bottom + 2*first, bytes);
             }
         };
-        if (full || resharpen) {
+        if (row_ov_now || row_ov_prev) {
+            for (int col = 0; col < cols; ++col) {
+                const int px = 2 * col;
+                const Color o0 = row_ov_now ? ov_top[px] : 0u;
+                const Color o1 = row_ov_now ? ov_top[px + 1] : 0u;
+                const Color o2 = row_ov_now ? ov_bot[px] : 0u;
+                const Color o3 = row_ov_now ? ov_bot[px + 1] : 0u;
+                const Color p0 = (row_ov_prev && old_ov_top) ? old_ov_top[px] : 0u;
+                const Color p1 = (row_ov_prev && old_ov_top) ? old_ov_top[px + 1] : 0u;
+                const Color p2 = (row_ov_prev && old_ov_bot) ? old_ov_bot[px] : 0u;
+                const Color p3 = (row_ov_prev && old_ov_bot) ? old_ov_bot[px + 1] : 0u;
+                const bool ov_same = (o0 == p0 && o1 == p1 && o2 == p2 && o3 == p3);
+                const bool sc_same = (!full && !resharpen && old_top) && (thresh == 0
+                    ? (load_u64_unaligned(top + px) == load_u64_unaligned(old_top + px) &&
+                       load_u64_unaligned(bottom + px) == load_u64_unaligned(old_bottom + px))
+                    : (near_color(top[px], old_top[px], thresh) && near_color(top[px + 1], old_top[px + 1], thresh) &&
+                       near_color(bottom[px], old_bottom[px], thresh) && near_color(bottom[px + 1], old_bottom[px + 1], thresh)));
+                if (!full && !resharpen && ov_same && sc_same)
+                    continue;
+                const Color a = top[px], b = top[px + 1], c = bottom[px], d = bottom[px + 1];
+                if ((o0 | o1 | o2 | o3) & 0xFF000000u) {
+                    const Color f0 = (o0 & 0xFF000000u) ? (o0 & 0xFFFFFFu) : a;
+                    const Color f1 = (o1 & 0xFF000000u) ? (o1 & 0xFFFFFFu) : b;
+                    const Color f2 = (o2 & 0xFF000000u) ? (o2 & 0xFFFFFFu) : c;
+                    const Color f3 = (o3 & 0xFF000000u) ? (o3 & 0xFFFFFFu) : d;
+                    emit_quad_ex(col, f0, f1, f2, f3, 0, 0);
+                } else {
+                    emit_quad(col, a, b, c, d);
+                }
+                if (!full && thresh > 0 && old_top) {
+                    old_top[px] = a; old_top[px + 1] = b;
+                    old_bottom[px] = c; old_bottom[px + 1] = d;
+                }
+            }
+        } else if (full || resharpen) {
             span(0, cols);
         } else {
             int begin = -1;
@@ -6397,6 +6593,14 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
         }
         if (old_top && (full || thresh == 0))
             std::memcpy(old_top, top, (size_t)w * 2 * sizeof(Color));
+        if (old_ov_top && (full || row_ov_now || row_ov_prev)) {
+            if (row_ov_now)
+                std::memcpy(old_ov_top, ov_top, (size_t)w * 2 * sizeof(Color));
+            else if (row_ov_prev)
+                std::memset(old_ov_top, 0, (size_t)w * 2 * sizeof(Color));
+        }
+        if ((size_t)y < prev_overlay_row_active.size())
+            prev_overlay_row_active[(size_t)y] = row_ov_now ? 1 : 0;
     }
     return (size_t)(dst - base_ptr);
 }
@@ -6429,6 +6633,14 @@ Screen::prepare_draw(bool* out_clear) {
             prev_cells.assign((size_t)(width / 2) * (size_t)(height / 2), EncodedCell{});
         else
             prev_cells.clear();
+        prev_overlay_buffer.clear();
+        prev_overlay_row_active.clear();
+        prev_has_overlay = false;
+    }
+    if (has_overlay || prev_has_overlay) {
+        if (prev_overlay_buffer.size() != pc) prev_overlay_buffer.assign(pc, 0);
+        const size_t rows = (size_t)(height / 2);
+        if (prev_overlay_row_active.size() != rows) prev_overlay_row_active.assign(rows, 0);
     }
     return full;
 }
@@ -6505,6 +6717,30 @@ Screen::apply_terminal_scroll(int d_cols, int d_rows, std::string& out_prefix) {
             }
         }
         prev_cells.swap(next_cells);
+    }
+
+    // Shift the previously presented Overlay plane cleanly along with the terminal scroll,
+    // so stale scrolled UI smears are cleared and stationary UI redraws crisply in place.
+    if (prev_has_overlay && prev_overlay_buffer.size() == pc) {
+        std::vector<Color> next_ov(pc, 0);
+        std::vector<uint8_t> next_ov_rows((size_t)rows, 0);
+        for (int y = 0; y < height; ++y) {
+            const int sy = y - dy_px;
+            if (sy < 0 || sy >= height) continue;
+            const Color* src_row = prev_overlay_buffer.data() + (size_t)sy * (size_t)width;
+            Color* dst_row = next_ov.data() + (size_t)y * (size_t)width;
+            bool row_active = false;
+            for (int x = 0; x < width; ++x) {
+                const int sx = x - dx_px;
+                const Color v = (sx >= 0 && sx < width) ? src_row[sx] : 0u;
+                dst_row[x] = v;
+                if (v) row_active = true;
+            }
+            if (row_active && (size_t)(y / ch) < next_ov_rows.size())
+                next_ov_rows[(size_t)(y / ch)] = 1;
+        }
+        prev_overlay_buffer.swap(next_ov);
+        prev_overlay_row_active.swap(next_ov_rows);
     }
     return true;
 }
@@ -6592,18 +6828,32 @@ Screen::draw_kitty() {
     }
     bool need_clear = false;
     const bool full = prepare_draw(&need_clear);
-    if (!full && std::memcmp(buffer.data(), prev_buffer.data(), buffer.size() * sizeof(Color)) == 0) {
+    const size_t pc = buffer.size();
+    const bool ov_cur = has_overlay && overlay_buffer.size() == pc;
+    const bool ov_prev = !full && prev_has_overlay && prev_overlay_buffer.size() == pc;
+    auto ov_same = [&]() {
+        if (ov_cur != ov_prev) return false;
+        if (!ov_cur) return true;
+        return std::memcmp(overlay_buffer.data(), prev_overlay_buffer.data(), pc * sizeof(Color)) == 0;
+    };
+    if (!full && std::memcmp(buffer.data(), prev_buffer.data(), pc * sizeof(Color)) == 0 && ov_same()) {
         output_buf.clear();
         return;
     }
-    std::memcpy(prev_buffer.data(), buffer.data(), buffer.size() * sizeof(Color));
+    std::memcpy(prev_buffer.data(), buffer.data(), pc * sizeof(Color));
+    if (ov_cur && prev_overlay_buffer.size() == pc)
+        std::memcpy(prev_overlay_buffer.data(), overlay_buffer.data(), pc * sizeof(Color));
+    else if (!prev_overlay_buffer.empty())
+        std::fill(prev_overlay_buffer.begin(), prev_overlay_buffer.end(), 0);
+    prev_has_overlay = ov_cur;
 
-    // Pack 0x00RRGGBB -> tightly packed 24-bit RGB bytes
-    const size_t rgb_bytes = buffer.size() * 3u;
+    // Pack 0x00RRGGBB -> tightly packed 24-bit RGB bytes (compositing Overlay over Scene)
+    const size_t rgb_bytes = pc * 3u;
     if (draw_scratch.size() < rgb_bytes) draw_scratch.resize(rgb_bytes);
     uint8_t* dst = (uint8_t*)draw_scratch.data();
-    for (size_t i = 0; i < buffer.size(); ++i) {
-        Color c = buffer[i];
+    for (size_t i = 0; i < pc; ++i) {
+        const Color ov = ov_cur ? overlay_buffer[i] : 0u;
+        Color c = (ov & 0xFF000000u) ? (ov & 0xFFFFFFu) : buffer[i];
         dst[i * 3 + 0] = (uint8_t)((c >> 16) & 0xFF);
         dst[i * 3 + 1] = (uint8_t)((c >> 8) & 0xFF);
         dst[i * 3 + 2] = (uint8_t)(c & 0xFF);
@@ -6660,21 +6910,34 @@ Screen::draw_sixel() {
     }
     bool need_clear = false;
     const bool full = prepare_draw(&need_clear);
-    if (!full && std::memcmp(buffer.data(), prev_buffer.data(), buffer.size() * sizeof(Color)) == 0) {
+    const size_t pc = (size_t)width * (size_t)height;
+    const bool ov_cur = has_overlay && overlay_buffer.size() == pc;
+    const bool ov_prev = !full && prev_has_overlay && prev_overlay_buffer.size() == pc;
+    auto ov_same = [&]() {
+        if (ov_cur != ov_prev) return false;
+        if (!ov_cur) return true;
+        return std::memcmp(overlay_buffer.data(), prev_overlay_buffer.data(), pc * sizeof(Color)) == 0;
+    };
+    if (!full && std::memcmp(buffer.data(), prev_buffer.data(), pc * sizeof(Color)) == 0 && ov_same()) {
         output_buf.clear();
         return;
     }
-    std::memcpy(prev_buffer.data(), buffer.data(), buffer.size() * sizeof(Color));
+    std::memcpy(prev_buffer.data(), buffer.data(), pc * sizeof(Color));
+    if (ov_cur && prev_overlay_buffer.size() == pc)
+        std::memcpy(prev_overlay_buffer.data(), overlay_buffer.data(), pc * sizeof(Color));
+    else if (!prev_overlay_buffer.empty())
+        std::fill(prev_overlay_buffer.begin(), prev_overlay_buffer.end(), 0);
+    prev_has_overlay = ov_cur;
 
     // Adaptive 256-color Median-Cut quantization over 5:5:5 RGB histogram + 4x4 Bayer dither.
-    const size_t pc = (size_t)width * (size_t)height;
     if (draw_scratch.size() < pc) draw_scratch.resize(pc);
     uint8_t* qidx = (uint8_t*)draw_scratch.data();
 
     struct HistBin { uint16_t rgb555; uint32_t count; };
     std::vector<uint32_t> hist(32768, 0);
     for (size_t i = 0; i < pc; ++i) {
-        Color c = buffer[i];
+        const Color ov = ov_cur ? overlay_buffer[i] : 0u;
+        Color c = (ov & 0xFF000000u) ? (ov & 0xFFFFFFu) : buffer[i];
         uint16_t k = (uint16_t)((((c >> 19) & 31u) << 10) | (((c >> 11) & 31u) << 5) | ((c >> 3) & 31u));
         hist[k]++;
     }
@@ -6766,10 +7029,12 @@ Screen::draw_sixel() {
     };
     for (int y = 0; y < height; ++y) {
         const Color* row = buffer.data() + (size_t)y * (size_t)width;
+        const Color* ov_row = ov_cur ? overlay_buffer.data() + (size_t)y * (size_t)width : nullptr;
         uint8_t* qrow = qidx + (size_t)y * (size_t)width;
         const int* brow = bayer4[y & 3];
         for (int x = 0; x < width; ++x) {
-            Color c = row[x];
+            const Color ov = ov_row ? ov_row[x] : 0u;
+            Color c = (ov & 0xFF000000u) ? (ov & 0xFFFFFFu) : row[x];
             int d = brow[x & 3];
             int r = std::clamp((int)((c >> 16) & 0xFF) + d, 0, 255);
             int g = std::clamp((int)((c >> 8) & 0xFF) + d, 0, 255);
@@ -6858,12 +7123,15 @@ Screen::draw_ansi_half() {
     const bool full = prepare_draw(&need_clear);
     const int rows = height / 2;
     const int tol = ansi_tolerance;
-    auto close_rgb = [&](Color a, Color b) {
+    const size_t pc = (size_t)width * (size_t)height;
+    const bool ov_cur = has_overlay && overlay_buffer.size() == pc;
+    const bool ov_prev = !full && prev_has_overlay && prev_overlay_buffer.size() == pc;
+    auto close_rgb = [&](Color a, Color b, int lim) {
         if (a == b) return true;
-        if (tol == 0) return false;
-        return std::abs((int)((a >> 16) & 0xFF) - (int)((b >> 16) & 0xFF)) <= tol &&
-               std::abs((int)((a >> 8) & 0xFF) - (int)((b >> 8) & 0xFF)) <= tol &&
-               std::abs((int)(a & 0xFF) - (int)(b & 0xFF)) <= tol;
+        if (lim == 0) return false;
+        return std::abs((int)((a >> 16) & 0xFF) - (int)((b >> 16) & 0xFF)) <= lim &&
+               std::abs((int)((a >> 8) & 0xFF) - (int)((b >> 8) & 0xFF)) <= lim &&
+               std::abs((int)(a & 0xFF) - (int)(b & 0xFF)) <= lim;
     };
     output_buf.clear();
     output_buf.reserve((size_t)width * (size_t)rows * 16u + 64u);
@@ -6873,22 +7141,37 @@ Screen::draw_ansi_half() {
     bool any = false;
     char seq[64];
     for (int r = 0; r < rows; ++r) {
-        const Color* top = buffer.data() + (size_t)(r * 2) * (size_t)width;
+        const size_t off = (size_t)(r * 2) * (size_t)width;
+        const Color* top = buffer.data() + off;
         const Color* bot = top + (size_t)width;
-        Color* ptop = prev_buffer.data() + (size_t)(r * 2) * (size_t)width;
+        Color* ptop = prev_buffer.data() + off;
         Color* pbot = ptop + (size_t)width;
+        const Color* ovt = ov_cur ? overlay_buffer.data() + off : nullptr;
+        const Color* ovb = ovt ? ovt + (size_t)width : nullptr;
+        Color* povt = (prev_overlay_buffer.size() == pc) ? prev_overlay_buffer.data() + off : nullptr;
+        Color* povb = povt ? povt + (size_t)width : nullptr;
         for (int c = 0; c < width; ++c) {
-            Color ct = top[c], cb = bot[c];
-            if (!full && close_rgb(ct, ptop[c]) && close_rgb(cb, pbot[c])) continue;
-            ptop[c] = ct;
-            pbot[c] = cb;
+            const Color ot = ovt ? ovt[c] : 0u;
+            const Color ob = ovb ? ovb[c] : 0u;
+            const Color pot = (ov_prev && povt) ? povt[c] : 0u;
+            const Color pob = (ov_prev && povb) ? povb[c] : 0u;
+            const Color ct = (ot & 0xFF000000u) ? (ot & 0xFFFFFFu) : top[c];
+            const Color cb = (ob & 0xFF000000u) ? (ob & 0xFFFFFFu) : bot[c];
+            const int cell_tol = ((ot | ob) & 0xFF000000u) ? 0 : tol;
+            const bool ov_changed = (ot != pot || ob != pob);
+            if (!full && !ov_changed && close_rgb(ct, ptop[c], cell_tol) && close_rgb(cb, pbot[c], cell_tol))
+                continue;
+            ptop[c] = top[c];
+            pbot[c] = bot[c];
+            if (povt) povt[c] = ot;
+            if (povb) povb[c] = ob;
             any = true;
             if (cur_r != r || cur_c != c) {
                 int len = std::snprintf(seq, sizeof(seq), "\x1b[%d;%dH", r + 1, c + 1);
                 output_buf.append(seq, (size_t)len);
             }
-            const bool need_fg = (last_fg == ~0u || !close_rgb(ct, last_fg));
-            const bool need_bg = (last_bg == ~0u || !close_rgb(cb, last_bg));
+            const bool need_fg = (last_fg == ~0u || !close_rgb(ct, last_fg, cell_tol));
+            const bool need_bg = (last_bg == ~0u || !close_rgb(cb, last_bg, cell_tol));
             if (need_fg && need_bg) {
                 int len = std::snprintf(seq, sizeof(seq), "\x1b[38;2;%u;%u;%u;48;2;%u;%u;%um",
                                         (ct >> 16) & 0xFF, (ct >> 8) & 0xFF, ct & 0xFF,
@@ -6911,6 +7194,7 @@ Screen::draw_ansi_half() {
             cur_c = c + 1;
         }
     }
+    prev_has_overlay = ov_cur;
     if (!any && !full) output_buf.clear();
     else output_buf.append("\x1b[?2026l");
 }
@@ -6925,12 +7209,15 @@ Screen::draw_ansi_full() {
     bool need_clear = false;
     const bool full = prepare_draw(&need_clear);
     const int tol = ansi_tolerance;
-    auto close_rgb = [&](Color a, Color b) {
+    const size_t pc = (size_t)width * (size_t)height;
+    const bool ov_cur = has_overlay && overlay_buffer.size() == pc;
+    const bool ov_prev = !full && prev_has_overlay && prev_overlay_buffer.size() == pc;
+    auto close_rgb = [&](Color a, Color b, int lim) {
         if (a == b) return true;
-        if (tol == 0) return false;
-        return std::abs((int)((a >> 16) & 0xFF) - (int)((b >> 16) & 0xFF)) <= tol &&
-               std::abs((int)((a >> 8) & 0xFF) - (int)((b >> 8) & 0xFF)) <= tol &&
-               std::abs((int)(a & 0xFF) - (int)(b & 0xFF)) <= tol;
+        if (lim == 0) return false;
+        return std::abs((int)((a >> 16) & 0xFF) - (int)((b >> 16) & 0xFF)) <= lim &&
+               std::abs((int)((a >> 8) & 0xFF) - (int)((b >> 8) & 0xFF)) <= lim &&
+               std::abs((int)(a & 0xFF) - (int)(b & 0xFF)) <= lim;
     };
     output_buf.clear();
     output_buf.reserve((size_t)width * (size_t)height * 12u + 64u);
@@ -6940,18 +7227,25 @@ Screen::draw_ansi_full() {
     bool any = false;
     char seq[48];
     for (int r = 0; r < height; ++r) {
-        const Color* row = buffer.data() + (size_t)r * (size_t)width;
-        Color* prow = prev_buffer.data() + (size_t)r * (size_t)width;
+        const size_t off = (size_t)r * (size_t)width;
+        const Color* row = buffer.data() + off;
+        Color* prow = prev_buffer.data() + off;
+        const Color* ovr = ov_cur ? overlay_buffer.data() + off : nullptr;
+        Color* povr = (prev_overlay_buffer.size() == pc) ? prev_overlay_buffer.data() + off : nullptr;
         for (int c = 0; c < width; ++c) {
-            Color cb = row[c];
-            if (!full && close_rgb(cb, prow[c])) continue;
-            prow[c] = cb;
+            const Color ov = ovr ? ovr[c] : 0u;
+            const Color pov = (ov_prev && povr) ? povr[c] : 0u;
+            Color cb = (ov & 0xFF000000u) ? (ov & 0xFFFFFFu) : row[c];
+            const int cell_tol = (ov & 0xFF000000u) ? 0 : tol;
+            if (!full && ov == pov && close_rgb(cb, prow[c], cell_tol)) continue;
+            prow[c] = row[c];
+            if (povr) povr[c] = ov;
             any = true;
             if (cur_r != r || cur_c != c) {
                 int len = std::snprintf(seq, sizeof(seq), "\x1b[%d;%dH", r + 1, c + 1);
                 output_buf.append(seq, (size_t)len);
             }
-            if (last_bg == ~0u || !close_rgb(cb, last_bg)) {
+            if (last_bg == ~0u || !close_rgb(cb, last_bg, cell_tol)) {
                 int len = std::snprintf(seq, sizeof(seq), "\x1b[48;2;%u;%u;%um",
                                         (cb >> 16) & 0xFF, (cb >> 8) & 0xFF, cb & 0xFF);
                 output_buf.append(seq, (size_t)len);
@@ -6962,6 +7256,7 @@ Screen::draw_ansi_full() {
             cur_c = c + 1;
         }
     }
+    prev_has_overlay = ov_cur;
     if (!any && !full) output_buf.clear();
     else output_buf.append("\x1b[?2026l");
 }
@@ -6985,6 +7280,7 @@ Screen::draw() {
     if (capacity > draw_scratch.size()) draw_scratch.resize(capacity);
     const size_t written = draw_band_raw(0, rows, full, draw_scratch.data());
     prev_encode_level = adaptive_encode_level;
+    prev_has_overlay = has_overlay && overlay_buffer.size() == (size_t)width * (size_t)height;
     output_buf.append(draw_scratch.data(), written);
     output_buf.append("\x1b[?2026l");
 }
@@ -7214,7 +7510,7 @@ Screen::apply_taa() {
 
 template<class RunRows>
 void
-Screen::resolve_taa(const Mat4* current_to_previous, float fx, float fy, Vec2f jitter, Vec2f previous_jitter, RunRows run) {
+Screen::resolve_taa(const Mat4* current_to_previous, float fx, float fy, Vec2f jitter, Vec2f previous_jitter, RunRows run, bool skip_history_blend) {
     if (width <= 0 || height <= 0 || buffer.size() != (size_t)width * (size_t)height)
         return;
     const bool reproject = current_to_previous && fx > 0 && fy > 0 && z_buffer.size() == buffer.size();
@@ -7230,44 +7526,143 @@ Screen::resolve_taa(const Mat4* current_to_previous, float fx, float fy, Vec2f j
     }
     aa_scratch.resize(buffer.size());
     const auto& lin = PBRTables::get().srgb_to_lin;
-    auto blend = [&](int a, int b) -> int {
+    auto blend = [&](int a, int b, float hist_w) -> int {
         if (a == b) return a;
-        return (int)(PBRTables::linear_to_srgb_255((lin[a] + lin[b]) * 0.5f) + 0.5f);
+        const float cur_w = 1.0f - hist_w;
+        return (int)(PBRTables::linear_to_srgb_255(lin[a] * hist_w + lin[b] * cur_w) + 0.5f);
     };
     run([&](int first_row, int last_row) {
         for (int y = first_row; y < last_row; ++y) {
             for (int x = 0; x < width; x++) {
                 size_t i = (size_t)x + (size_t)y * (size_t)width;
-                size_t source = i;
+                const Color cur_px = buffer[i];
+                float hist_w = 0.5f;
+                int hx_r = 0, hx_g = 0, hx_b = 0;
                 if (reproject) {
-                    // Reconstruct the current pixel center in view space, then project it
-                    // into the previous camera. Reject sky, offscreen and disoccluded samples.
-                    aa_scratch[i] = buffer[i];
+                    aa_scratch[i] = cur_px;
                     velocity[i] = {};
-                    if (!(z_buffer[i] > 0)) continue;
-                    const float z = 1.0f / z_buffer[i];
+                    const bool is_fg = (z_buffer[i] > 0.0f);
+                    const float z = is_fg ? (1.0f / z_buffer[i]) : 1.0f;
                     const float vx = (x + 0.5f - width * 0.5f - jitter.u * 0.6f) * z / fx;
                     const float vy = (height * 0.5f + jitter.v * 0.6f - y - 0.5f) * z / fy;
-                    const MotionTriangle* motion = motion_hits.empty() ? nullptr : motion_hits[i];
-                    const Vec4 p = motion ? motion->previous_at(x, y) : *current_to_previous * Vec4(vx, vy, z, 1.0f);
-                    if (!(p.z > 0)) continue;
+                    const MotionTriangle* motion = (is_fg && !motion_hits.empty()) ? motion_hits[i] : nullptr;
+                    // Sky (z == 0) reprojects at infinity using pure camera rotation (w = 0)
+                    const Vec4 p = motion
+                        ? motion->previous_at(x, y)
+                        : (*current_to_previous * Vec4(vx, vy, z, is_fg ? 1.0f : 0.0f));
+                    if (!(p.z > 0.0f)) continue;
                     const float u = width * 0.5f + previous_jitter.u * 0.6f + fx * p.x / p.z;
                     const float v = height * 0.5f + previous_jitter.v * 0.6f - fy * p.y / p.z;
-                    if (!(u >= 0 && u < width && v >= 0 && v < height)) continue;
-                    velocity[i] = {x + 0.5f - u + (previous_jitter.u - jitter.u) * 0.6f,
-                                   y + 0.5f - v + (previous_jitter.v - jitter.v) * 0.6f};
-                    source = (size_t)v * (size_t)width + (size_t)u;
-                    if (!(fabsf(taa_depth[source] * p.z - 1.0f) < 0.02f)) continue;
+                    const float vel_u = x + 0.5f - u + (previous_jitter.u - jitter.u) * 0.6f;
+                    const float vel_v = y + 0.5f - v + (previous_jitter.v - jitter.v) * 0.6f;
+                    const float hx = x + 0.5f - vel_u;
+                    const float hy = y + 0.5f - vel_v;
+                    if (!(hx >= 0.0f && hx < (float)width && hy >= 0.0f && hy < (float)height)) continue;
+                    velocity[i] = {vel_u, vel_v};
+
+                    auto depth_ok = [&](size_t idx) -> bool {
+                        const float td = taa_depth[idx];
+                        if (!is_fg) return td <= 0.0f;
+                        return td > 0.0f && fabsf(td * p.z - 1.0f) < 0.04f;
+                    };
+
+                    // Depth-aware bilinear sampling centered on unjittered (hx, hy)
+                    const float gx = hx - 0.5f, gy = hy - 0.5f;
+                    const int x0 = std::clamp((int)std::floor(gx), 0, width - 1);
+                    const int y0 = std::clamp((int)std::floor(gy), 0, height - 1);
+                    const int x1 = std::min(width - 1, x0 + 1);
+                    const int y1 = std::min(height - 1, y0 + 1);
+                    const float tx = std::clamp(gx - (float)x0, 0.0f, 1.0f);
+                    const float ty = std::clamp(gy - (float)y0, 0.0f, 1.0f);
+                    const size_t taps[4] = {
+                        (size_t)y0 * (size_t)width + (size_t)x0,
+                        (size_t)y0 * (size_t)width + (size_t)x1,
+                        (size_t)y1 * (size_t)width + (size_t)x0,
+                        (size_t)y1 * (size_t)width + (size_t)x1
+                    };
+                    const float wts[4] = {
+                        (1.0f - tx) * (1.0f - ty), tx * (1.0f - ty),
+                        (1.0f - tx) * ty,          tx * ty
+                    };
+                    float wsum = 0.0f, ar = 0.0f, ag = 0.0f, ab = 0.0f;
+                    bool all_same_cur = true;
+                    for (int t = 0; t < 4; ++t) {
+                        if (!depth_ok(taps[t])) { all_same_cur = false; continue; }
+                        const Color hc = taa_history[taps[t]];
+                        if (hc != cur_px) all_same_cur = false;
+                        ar += lin[(hc >> 16) & 255] * wts[t];
+                        ag += lin[(hc >> 8) & 255] * wts[t];
+                        ab += lin[hc & 255] * wts[t];
+                        wsum += wts[t];
+                    }
+                    bool has_hist = false;
+                    if (wsum > 1e-4f) {
+                        if (skip_history_blend || all_same_cur) { aa_scratch[i] = cur_px; continue; }
+                        const float inv_w = 1.0f / wsum;
+                        hx_r = (int)(PBRTables::linear_to_srgb_255(ar * inv_w) + 0.5f);
+                        hx_g = (int)(PBRTables::linear_to_srgb_255(ag * inv_w) + 0.5f);
+                        hx_b = (int)(PBRTables::linear_to_srgb_255(ab * inv_w) + 0.5f);
+                        has_hist = true;
+                    } else if (is_fg) {
+                        // 3x3 dilated foreground depth fallback at silhouette boundaries
+                        const int cx = std::clamp((int)hx, 0, width - 1);
+                        const int cy = std::clamp((int)hy, 0, height - 1);
+                        float best_err = 0.05f;
+                        size_t best_idx = 0;
+                        bool found = false;
+                        for (int dy = -1; dy <= 1; ++dy) {
+                            const int ny = cy + dy;
+                            if (ny < 0 || ny >= height) continue;
+                            for (int dx = -1; dx <= 1; ++dx) {
+                                const int nx = cx + dx;
+                                if (nx < 0 || nx >= width) continue;
+                                const size_t ni = (size_t)ny * (size_t)width + (size_t)nx;
+                                const float td = taa_depth[ni];
+                                if (!(td > 0.0f)) continue;
+                                const float err = fabsf(td * p.z - 1.0f);
+                                if (err < best_err) { best_err = err; best_idx = ni; found = true; }
+                            }
+                        }
+                        if (found) {
+                            const Color hc = taa_history[best_idx];
+                            if (skip_history_blend || hc == cur_px) { aa_scratch[i] = cur_px; continue; }
+                            hx_r = (int)((hc >> 16) & 255);
+                            hx_g = (int)((hc >> 8) & 255);
+                            hx_b = (int)(hc & 255);
+                            has_hist = true;
+                        }
+                    }
+                    if (!has_hist) continue;
+                    const float speed = std::fabs(vel_u) + std::fabs(vel_v);
+                    hist_w = std::clamp(0.875f - speed * 0.12f, 0.50f, 0.875f);
+                } else {
+                    const Color hc = taa_history[i];
+                    if (skip_history_blend || cur_px == hc) { aa_scratch[i] = cur_px; continue; }
+                    hx_r = (int)((hc >> 16) & 255);
+                    hx_g = (int)((hc >> 8) & 255);
+                    hx_b = (int)(hc & 255);
                 }
-                if (buffer[i] == taa_history[source]) { aa_scratch[i] = buffer[i]; continue; }
-                Vec3 cur = unpack_color(buffer[i]), hist = unpack_color(taa_history[source]);
-                int mi[3] = { 255, 255, 255 }, ma[3] = { 0, 0, 0 };
+                Vec3 cur = unpack_color(cur_px);
+                int mi[3] = { (int)cur.x, (int)cur.y, (int)cur.z };
+                int ma[3] = { (int)cur.x, (int)cur.y, (int)cur.z };
+                const float z_cur = reproject ? z_buffer[i] : 0.0f;
+                const bool fg_cur = z_cur > 0.0f;
                 for (int dy = -1; dy <= 1; dy++)
                     for (int dx = -1; dx <= 1; dx++) {
                         int nx = x + dx, ny = y + dy;
                         if (nx < 0 || nx >= width || ny < 0 || ny >= height)
                             continue;
-                        Vec3 n = unpack_color(buffer[(size_t)nx + (size_t)ny * (size_t)width]);
+                        const size_t ni = (size_t)nx + (size_t)ny * (size_t)width;
+                        if (reproject) {
+                            // Never let background/sky or disjoint depths poison the foreground specular AABB
+                            const float zn = z_buffer[ni];
+                            if (fg_cur) {
+                                if (!(zn > 0.0f) || fabsf(zn / z_cur - 1.0f) >= 0.08f) continue;
+                            } else {
+                                if (zn > 0.0f) continue;
+                            }
+                        }
+                        Vec3 n = unpack_color(buffer[ni]);
                         if (n.x < mi[0]) mi[0] = n.x;
                         if (n.x > ma[0]) ma[0] = n.x;
                         if (n.y < mi[1]) mi[1] = n.y;
@@ -7275,11 +7670,16 @@ Screen::resolve_taa(const Mat4* current_to_previous, float fx, float fy, Vec2f j
                         if (n.z < mi[2]) mi[2] = n.z;
                         if (n.z > ma[2]) ma[2] = n.z;
                     }
-                Vec3 cl;
-                cl.x = std::clamp(hist.x, mi[0], ma[0]);
-                cl.y = std::clamp(hist.y, mi[1], ma[1]);
-                cl.z = std::clamp(hist.z, mi[2], ma[2]);
-                aa_scratch[i] = pack_color(Vec3(blend(cl.x, cur.x), blend(cl.y, cur.y), blend(cl.z, cur.z)));
+                const int cr = std::clamp(hx_r, mi[0], ma[0]);
+                const int cg = std::clamp(hx_g, mi[1], ma[1]);
+                const int cb = std::clamp(hx_b, mi[2], ma[2]);
+                if (reproject) {
+                    const int max_d = std::max({ std::abs(cr - (int)cur.x), std::abs(cg - (int)cur.y), std::abs(cb - (int)cur.z) });
+                    hist_w = std::max(0.45f, hist_w / (1.0f + (float)max_d * 0.015f));
+                }
+                aa_scratch[i] = pack_color(Vec3(blend(cr, (int)cur.x, hist_w),
+                                                blend(cg, (int)cur.y, hist_w),
+                                                blend(cb, (int)cur.z, hist_w)));
             }
         }
     });
@@ -7287,7 +7687,7 @@ Screen::resolve_taa(const Mat4* current_to_previous, float fx, float fy, Vec2f j
     taa_history = buffer;
     if (reproject) taa_depth = z_buffer;
     else taa_depth.clear();
-    taa_frame_count = taa_frame_count == INT32_MAX ? 16 : taa_frame_count + 1;
+    taa_frame_count = skip_history_blend ? 1 : (taa_frame_count == INT32_MAX ? 16 : taa_frame_count + 1);
 }
 
 Vec2f
@@ -11197,17 +11597,36 @@ Layer2D::fill_rect(float nx, float ny, float nw, float nh, Vec3 bg) {
             set_cell(c, r, ' ', bg, bg);
 }
 void
+Layer2D::set_stroke(int sx, int sy) {
+    m_stroke_x = std::max(1, sx);
+    m_stroke_y = std::max(1, sy);
+}
+void
+Layer2D::set_stroke_for(TerminalProtocol proto, int base) {
+    const int by = std::max(1, base);
+    const bool tall = (proto == TerminalProtocol::Ansi || proto == TerminalProtocol::AnsiFull);
+    set_stroke(tall ? by * 2 : by, by);
+}
+void
 Layer2D::draw_border(float nx, float ny, float nw, float nh, Vec3 col) {
     int x = n2x(nx, m_width), y = n2x(ny, m_height), w = n2x(nw, m_width), h = n2x(nh, m_height);
     if (w <= 0 || h <= 0)
         return;
-    for (int i = std::max(0, -x); i < std::min(w, m_width - x); ++i) {
-        set_cell(x + i, y, ' ', col, col);
-        set_cell(x + i, y + h - 1, ' ', col, col);
-    }
-    for (int i = std::max(1, -y); i < std::min(h - 1, m_height - y); ++i) {
-        set_cell(x, y + i, ' ', col, col);
-        set_cell(x + w - 1, y + i, ' ', col, col);
+    const int tx = std::min(m_stroke_x, w);
+    const int ty = std::min(m_stroke_y, h);
+    const int x_end = std::min(m_width, x + w);
+    const int y_end = std::min(m_height, y + h);
+    for (int py = std::max(0, y); py < y_end; ++py) {
+        const bool y_edge = (py < y + ty || py >= y + h - ty);
+        if (y_edge) {
+            for (int px = std::max(0, x); px < x_end; ++px)
+                set_cell(px, py, ' ', col, col);
+        } else {
+            for (int px = std::max(0, x); px < std::min(x_end, x + tx); ++px)
+                set_cell(px, py, ' ', col, col);
+            for (int px = std::max(0, x + w - tx); px < x_end; ++px)
+                set_cell(px, py, ' ', col, col);
+        }
     }
 }
 
@@ -11253,8 +11672,11 @@ void
 Layer2D::draw_line(float nx0, float ny0, float nx1, float ny1, Vec3 col) {
     int x0 = n2x(nx0, m_width), y0 = n2x(ny0, m_height), x1 = n2x(nx1, m_width), y1 = n2x(ny1, m_height);
     int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1, dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1, err = dx + dy;
+    const int ox = m_stroke_x / 2, oy = m_stroke_y / 2;
     while (true) {
-        set_cell(x0, y0, ' ', col, col);
+        for (int bdy = 0; bdy < m_stroke_y; ++bdy)
+            for (int bdx = 0; bdx < m_stroke_x; ++bdx)
+                set_cell(x0 - ox + bdx, y0 - oy + bdy, ' ', col, col);
         if (x0 == x1 && y0 == y1)
             break;
         int e2 = 2 * err;
@@ -11268,26 +11690,39 @@ Layer2D::draw_line(float nx0, float ny0, float nx1, float ny1, Vec3 col) {
         }
     }
 }
-void
-Layer2D::composite_to(std::vector<Color>& t, int tw, int th) const {
-    if (!m_visible || tw <= 0 || th <= 0 || t.size() < (size_t)tw * th)
-        return;
-    const int w = std::min(m_width, tw), h = std::min(m_height, th);
+template<class Emit>
+static void
+layer2d_walk_pixels(const Cell* cells, int mw, int mh, int tw, int th, Emit&& emit) {
+    const int w = std::min(mw, tw), h = std::min(mh, th);
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) {
-            const auto& c = cell(x, y);
+            const auto& c = cells[(size_t)x + (size_t)y * mw];
             if (c.transparent) continue;
             const Color bg = pack_color(c.bg);
             if (!c.has_text || c.ch == ' ') {
-                t[(size_t)y * tw + x] = bg;
+                emit(x, y, bg);
                 continue;
             }
             const Color fg = pack_color(c.fg);
             const auto* rows = glyph_rows((unsigned char)c.ch);
             for (int dy = 0; dy < std::min(5, h - y); ++dy)
                 for (int dx = 0; dx < std::min(3, w - x); ++dx)
-                    t[(size_t)(y + dy) * tw + x + dx] = (rows[dy] & (0x80 >> dx)) ? fg : bg;
+                    emit(x + dx, y + dy, (rows[dy] & (0x80 >> dx)) ? fg : bg);
         }
+}
+void
+Layer2D::composite_to(std::vector<Color>& t, int tw, int th) const {
+    if (!m_visible || tw <= 0 || th <= 0 || t.size() < (size_t)tw * th)
+        return;
+    layer2d_walk_pixels(m_cells.data(), m_width, m_height, tw, th,
+                        [&](int x, int y, Color col) { t[(size_t)y * tw + x] = col; });
+}
+void
+Layer2D::composite_overlay(Screen& target) const {
+    if (!m_visible || target.width <= 0 || target.height <= 0)
+        return;
+    layer2d_walk_pixels(m_cells.data(), m_width, m_height, target.width, target.height,
+                        [&](int x, int y, Color col) { target.set_overlay_pixel(x, y, col); });
 }
 
 // ── TUI implementation ─────────────────────────────────────────
@@ -11325,9 +11760,11 @@ Button::draw(Layer2D& l) {
         (int)std::min<size_t>(m_text.size(), (INT32_MAX / 4) / size) * size + 2 * padding;
     m_button_h = m_explicit_size ? n2x(m_nh, m_layer_h) : size + 2 * padding;
     const int right = x + m_button_w, bottom = y + m_button_h;
+    const int bx = std::min(l.m_stroke_x, std::max(1, m_button_w / 2));
+    const int by = std::min(l.m_stroke_y, std::max(1, m_button_h / 2));
     for (int py = std::max(0, y); py < std::min(bottom, m_layer_h); ++py)
         for (int px = std::max(0, x); px < std::min(right, m_layer_w); ++px) {
-            const bool edge = px == x || px == right - 1 || py == y || py == bottom - 1;
+            const bool edge = px < x + bx || px >= right - bx || py < y + by || py >= bottom - by;
             const Vec3 color = edge ? m_fg : m_bg;
             l.set_cell(px, py, ' ', color, color);
         }
@@ -11418,8 +11855,21 @@ Renderer::update() {
                 desired = 1;
             }
             screen.adaptive_encode_level = desired;
+            // Scale transient spatial/temporal tolerance when terminal I/O saturates at high cell counts.
+            const double recent_io_ms = (output == Output::Console && async_io_enabled)
+                ? io_last_write_ms.load(std::memory_order_relaxed) : 0.0;
+            const size_t cell_cnt = (size_t)(screen.width / 2) * (size_t)(screen.height / 2);
+            int tol_boost = 0;
+            if (recent_io_ms > 70.0) tol_boost += 4;
+            else if (recent_io_ms > 35.0) tol_boost += 2;
+            if (desired >= 1) tol_boost += (desired >= 2 ? 4 : 3);
+            else if (cell_cnt >= 20000 && recent_io_ms > 25.0) tol_boost += 2;
+            screen.adaptive_tol_boost = tol_boost;
+            screen.color_diff_threshold = std::max(base_color_threshold, std::min(tol_boost, 5));
         } else {
             screen.adaptive_encode_level = 0;
+            screen.adaptive_tol_boost = 0;
+            screen.color_diff_threshold = base_color_threshold;
         }
     }
     render_frame();
@@ -12237,7 +12687,12 @@ Renderer::render_frame() {
                      old.intensity != now.intensity || !(old.color == now.color);
             prev_lights[i] = now;
         }
-        if (lens_changed || relit) screen.reset_taa();
+        if (lens_changed) screen.reset_taa();
+        taa_relit = relit;
+        if (!camera_changed && !geometry_changed && !lens_changed && !relit && screen.get_taa_frame_count() > 0)
+            ++taa_static_frames;
+        else
+            taa_static_frames = 0;
         prev_meshes.resize(meshes.size());
         moving_positions.assign(meshes.size(), nullptr);
         // Project only moved objects into the previous view. Static geometry
@@ -12256,9 +12711,10 @@ Renderer::render_frame() {
         }
         if (track_motion) screen.motion_hits.assign(pc, nullptr);
         else screen.motion_hits.clear();
-        taa_jitter = Screen::halton_jitter(screen.get_taa_frame_count() % 16 + 1);
+        taa_jitter = (taa_static_frames >= 16) ? Vec2f{} : Screen::halton_jitter(screen.get_taa_frame_count() % 16 + 1);
         camera.set_jitter(taa_jitter.u, taa_jitter.v);
     } else {
+        taa_static_frames = 0;
         camera.set_jitter(0, 0);
     }
 
@@ -12506,10 +12962,248 @@ Renderer::prepare_frame(const Mat4& vm) {
     }
 }
 
+static inline Color
+pack_rgb8(int r, int g, int b) {
+    return ((Color)std::clamp(r, 0, 255) << 16) |
+           ((Color)std::clamp(g, 0, 255) << 8) |
+           (Color)std::clamp(b, 0, 255);
+}
+
+static inline Color
+xray_heatmap(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    // Scientific 5-stop Turbo-inspired ramp: deep navy -> cyan -> emerald -> amber -> white-hot
+    static constexpr float kStops[5][3] = {
+        {  20.0f,  28.0f,  95.0f },
+        {  32.0f, 185.0f, 225.0f },
+        {  85.0f, 235.0f, 130.0f },
+        { 250.0f, 190.0f,  45.0f },
+        { 255.0f, 250.0f, 240.0f },
+    };
+    const float scaled = t * 4.0f;
+    const int idx = std::min(3, (int)scaled);
+    const float frac = scaled - (float)idx;
+    return pack_rgb8(
+        (int)(kStops[idx][0] + (kStops[idx + 1][0] - kStops[idx][0]) * frac),
+        (int)(kStops[idx][1] + (kStops[idx + 1][1] - kStops[idx][1]) * frac),
+        (int)(kStops[idx][2] + (kStops[idx + 1][2] - kStops[idx][2]) * frac));
+}
+
+void
+Renderer::apply_debug_view() {
+    const int w = screen.width, h = screen.height;
+    if (w <= 0 || h <= 0 || screen.buffer.size() != (size_t)w * (size_t)h)
+        return;
+
+    switch (debug_view_mode) {
+        case DebugView::Depth: {
+            if (screen.z_buffer.size() != (size_t)w * (size_t)h) return;
+            const float n = std::max(0.05f, camera.n);
+            parallel_rows(h, [&](int a, int b) {
+                for (int y = a; y < b; ++y) {
+                    const float* zr = screen.z_buffer.data() + (size_t)y * (size_t)w;
+                    Color* dst = screen.buffer.data() + (size_t)y * (size_t)w;
+                    for (int x = 0; x < w; ++x) {
+                        const float iz = zr[x];
+                        if (!(iz > 0.0f)) { dst[x] = 0x0A0E16u; continue; }
+                        const float norm = std::pow(std::clamp(iz * n * 1.4f, 0.0f, 1.0f), 0.42f);
+                        dst[x] = xray_heatmap(norm);
+                    }
+                }
+            });
+            break;
+        }
+        case DebugView::SSAO: {
+            const int sc = std::max(1, frame_scale);
+            const int ao_w = std::max(1, frame_eff_w ? frame_eff_w : w * sc);
+            const int ao_h = std::max(1, frame_eff_h ? frame_eff_h : h * sc);
+            const bool valid_ao = ssao_enabled && ao_visibility.size() == (size_t)ao_w * (size_t)ao_h;
+            const bool valid_z = screen.z_buffer.size() == (size_t)w * (size_t)h;
+            parallel_rows(h, [&](int a, int b) {
+                for (int y = a; y < b; ++y) {
+                    Color* dst = screen.buffer.data() + (size_t)y * (size_t)w;
+                    const float* zr = valid_z ? screen.z_buffer.data() + (size_t)y * (size_t)w : nullptr;
+                    const int ay = std::clamp(y * sc, 0, ao_h - 1);
+                    const float* ar = valid_ao ? ao_visibility.data() + (size_t)ay * (size_t)ao_w : nullptr;
+                    for (int x = 0; x < w; ++x) {
+                        if (zr && !(zr[x] > 0.0f)) { dst[x] = 0x101824u; continue; }
+                        const float v = ar ? std::clamp(ar[std::min(ao_w - 1, x * sc)], 0.0f, 1.0f) : 1.0f;
+                        // Boost contact contrast cleanly for terminal legibility
+                        const float c = std::pow(v, 1.35f);
+                        dst[x] = pack_rgb8((int)(c * 240.0f), (int)(c * 246.0f), (int)(c * 252.0f));
+                    }
+                }
+            });
+            break;
+        }
+        case DebugView::Motion: {
+            const bool has_vel = (screen.velocity.size() == (size_t)w * (size_t)h);
+            const bool has_z = (screen.z_buffer.size() == (size_t)w * (size_t)h);
+            const size_t n = (size_t)w * (size_t)h;
+            float alpha = 1.0f;
+            if (has_vel) {
+                const auto now = std::chrono::steady_clock::now();
+                const bool reset_vis = (motion_vis_buf.size() != n ||
+                                        motion_vis_time == std::chrono::steady_clock::time_point{} ||
+                                        std::chrono::duration<float>(now - motion_vis_time).count() > 0.25f);
+                if (reset_vis) {
+                    motion_vis_buf.resize(n);
+                } else {
+                    const float dt = std::clamp(std::chrono::duration<float>(now - motion_vis_time).count(), 0.001f, 0.25f);
+                    alpha = 1.0f - std::exp(-dt / 0.11f);
+                }
+                motion_vis_time = now;
+            } else {
+                motion_vis_buf.clear();
+            }
+            parallel_rows(h, [&](int a, int b) {
+                for (int y = a; y < b; ++y) {
+                    Color* dst = screen.buffer.data() + (size_t)y * (size_t)w;
+                    const Vec2f* vr = has_vel ? screen.velocity.data() + (size_t)y * (size_t)w : nullptr;
+                    Vec2f* mv = has_vel ? motion_vis_buf.data() + (size_t)y * (size_t)w : nullptr;
+                    const float* zr = has_z ? screen.z_buffer.data() + (size_t)y * (size_t)w : nullptr;
+                    for (int x = 0; x < w; ++x) {
+                        if (!vr) {
+                            dst[x] = (((x >> 2) ^ (y >> 2)) & 1) ? 0x262D3Du : 0x161B26u;
+                            continue;
+                        }
+                        const Vec2f cur = vr[x];
+                        const Vec2f sm = (alpha >= 0.999f)
+                            ? cur
+                            : Vec2f{ mv[x].u + (cur.u - mv[x].u) * alpha, mv[x].v + (cur.v - mv[x].v) * alpha };
+                        mv[x] = sm;
+                        const bool has_surf = (zr && zr[x] > 0.0f);
+                        if (!has_surf) {
+                            // Keep sky calm in Motion X-Ray even though TAA still tracks sky rotation
+                            dst[x] = 0x0C1018u;
+                            continue;
+                        }
+                        const float br = 34.0f, bg = 42.0f, bb = 58.0f;
+                        const float mag = std::hypotf(sm.u, sm.v);
+                        // Continuous deadzone [0.15, 1.95] px/frame eliminates mouse-jitter strobing
+                        const float t = std::clamp((mag - 0.15f) / 1.80f, 0.0f, 1.0f);
+                        const float mix = t * t * (3.0f - 2.0f * t);
+                        if (mix <= 0.0f) {
+                            dst[x] = pack_rgb8((int)br, (int)bg, (int)bb);
+                            continue;
+                        }
+                        const float ang = std::atan2(sm.v, sm.u);
+                        const float rf = (0.5f + 0.5f * std::cos(ang)) * 255.0f;
+                        const float gf = (0.5f + 0.5f * std::cos(ang - 2.094395f)) * 255.0f;
+                        const float bf = (0.5f + 0.5f * std::cos(ang + 2.094395f)) * 255.0f;
+                        dst[x] = pack_rgb8(
+                            (int)(br + (rf - br) * mix),
+                            (int)(bg + (gf - bg) * mix),
+                            (int)(bb + (bf - bb) * mix));
+                    }
+                }
+            });
+            break;
+        }
+        case DebugView::Edges: {
+            if (screen.z_buffer.size() != (size_t)w * (size_t)h) return;
+            const bool tall_px = (screen.protocol == TerminalProtocol::Ansi || screen.protocol == TerminalProtocol::AnsiFull);
+            parallel_rows(h, [&](int a, int b) {
+                for (int y = a; y < b; ++y) {
+                    const int yp = std::min(h - 1, y + 1);
+                    const float* z0 = screen.z_buffer.data() + (size_t)y * (size_t)w;
+                    const float* zp = screen.z_buffer.data() + (size_t)yp * (size_t)w;
+                    Color* dst = screen.buffer.data() + (size_t)y * (size_t)w;
+                    for (int x = 0; x < w; ++x) {
+                        const int xm = std::max(0, x - 1), xp = std::min(w - 1, x + 1);
+                        const float c = z0[x];
+                        // Match physical edge thickness (~2u under 1:2 ANSI subpixels, ~1u otherwise)
+                        const float gx = tall_px
+                            ? std::max(std::fabs(z0[xp] - z0[xm]), std::fabs(c - z0[xp]))
+                            : std::fabs(c - z0[xp]);
+                        const float gy = std::fabs(c - zp[x]);
+                        const float denom = tall_px
+                            ? std::max({ c, z0[xp], z0[xm], zp[x], 1e-4f })
+                            : std::max({ c, z0[xp], zp[x], 1e-4f });
+                        const float edge = std::clamp(((gx + gy) / denom) * 4.5f, 0.0f, 1.0f);
+                        const float bg = (c > 0.0f) ? 26.0f : 12.0f;
+                        dst[x] = pack_rgb8((int)(bg + edge * 20.0f), (int)(bg + edge * 228.0f), (int)(bg + 12.0f + edge * 218.0f));
+                    }
+                }
+            });
+            break;
+        }
+        case DebugView::ShadowMap: {
+            const ShadowMap& sm = get_shadow_map(0);
+            const int s = sm.size;
+            if (!sm.enabled || s <= 0 || sm.depth.empty()) {
+                std::fill(screen.buffer.begin(), screen.buffer.end(), 0x161A22u);
+                break;
+            }
+            // Render unfolded 4x3 cubemap cross (+Y / -X +Z +X -Z / -Y) with aspect-matched faces and borders
+            const bool tall_px = (screen.protocol == TerminalProtocol::Ansi || screen.protocol == TerminalProtocol::AnsiFull);
+            const int cell_y = std::max(4, std::min(tall_px ? (w / 8) : (w / 4), h / 3));
+            const int cell_x = tall_px ? (cell_y * 2) : cell_y;
+            const int bx_px = tall_px ? 2 : 1;
+            const int by_px = 1;
+            const int ox = (w - cell_x * 4) / 2;
+            const int oy = (h - cell_y * 3) / 2;
+            const size_t face_stride = (size_t)s * (size_t)s;
+            static constexpr int kFaceMap[3][4] = {
+                { -1,  2, -1, -1 }, // +Y
+                {  1,  4,  0,  5 }, // -X, +Z, +X, -Z
+                { -1,  3, -1, -1 }, // -Y
+            };
+            parallel_rows(h, [&](int a, int b) {
+                for (int y = a; y < b; ++y) {
+                    Color* dst = screen.buffer.data() + (size_t)y * (size_t)w;
+                    const int gy = (y >= oy) ? ((y - oy) / cell_y) : -1;
+                    const int ly = (gy >= 0 && gy < 3) ? (y - oy - gy * cell_y) : -1;
+                    for (int x = 0; x < w; ++x) {
+                        const int gx = (x >= ox) ? ((x - ox) / cell_x) : -1;
+                        const int lx = (gx >= 0 && gx < 4) ? (x - ox - gx * cell_x) : -1;
+                        const int face = (gx >= 0 && gx < 4 && gy >= 0 && gy < 3) ? kFaceMap[gy][gx] : -1;
+                        if (face < 0 || (!sm.cube && face != 0) || (size_t)(face + 1) * face_stride > sm.depth.size()) {
+                            dst[x] = 0x10141Cu;
+                            continue;
+                        }
+                        if (lx < bx_px || ly < by_px || lx >= cell_x - bx_px || ly >= cell_y - by_px) {
+                            dst[x] = 0x485870u; // Equal-thickness face frame border
+                            continue;
+                        }
+                        const int sx = std::clamp((lx * s) / cell_x, 0, s - 1);
+                        const int sy = std::clamp((ly * s) / cell_y, 0, s - 1);
+                        const float iz = sm.depth[(size_t)face * face_stride + (size_t)sy * (size_t)s + (size_t)sx];
+                        if (!(iz > 0.0f)) { dst[x] = 0x161E2Au; continue; }
+                        const float norm = std::pow(std::clamp(iz * 4.0f, 0.0f, 1.0f), 0.45f);
+                        dst[x] = xray_heatmap(norm);
+                    }
+                }
+            });
+            break;
+        }
+        case DebugView::Shaded:
+        default:
+            break;
+    }
+}
+
 void
 Renderer::composite_layers() {
-    if ((!screen.show_fps && hud_text.empty()) || screen.width <= 0 || screen.height <= 0 || screen.buffer.empty())
+    screen.clear_overlay();
+    if ((!screen.show_fps && hud_text.empty() && overlay_layers.empty()) ||
+        screen.width <= 0 || screen.height <= 0 || screen.buffer.empty())
         return;
+
+    if (!overlay_layers.empty()) {
+        std::vector<const Layer2D*> sorted;
+        sorted.reserve(overlay_layers.size());
+        for (const Layer2D* l : overlay_layers)
+            if (l && l->visible()) sorted.push_back(l);
+        std::stable_sort(sorted.begin(), sorted.end(),
+                         [](const Layer2D* a, const Layer2D* b) { return a->z() < b->z(); });
+        for (const Layer2D* l : sorted)
+            l->composite_overlay(screen);
+    }
+
+    if (!screen.show_fps && hud_text.empty())
+        return;
+
     const bool tall_px = (screen.protocol == TerminalProtocol::Ansi || screen.protocol == TerminalProtocol::AnsiFull);
     const int scale_y = std::max(1, (int)std::lround((float)screen.height * 0.025f / 5.0f));
     const int scale_x = tall_px ? (scale_y * 2) : scale_y;
@@ -12537,10 +13231,10 @@ Renderer::composite_layers() {
                         for (int dy = 0; dy < scale_y; ++dy) {
                             const int py = py0 + dy;
                             if ((unsigned)py >= (unsigned)screen.height) continue;
-                            Color* row = screen.buffer.data() + (size_t)py * (size_t)screen.width;
                             for (int dx = 0; dx < scale_x; ++dx) {
                                 const int px = px0 + dx;
-                                if ((unsigned)px < (unsigned)screen.width) row[px] = col_px;
+                                if ((unsigned)px < (unsigned)screen.width)
+                                    screen.set_overlay_pixel(px, py, col_px);
                             }
                         }
                     }
@@ -12589,9 +13283,22 @@ Renderer::composite_frame() {
             }
             break;
         case AA::TAA: {
+            if (taa_static_frames >= 16 &&
+                screen.taa_width == screen.width &&
+                screen.taa_history.size() == screen.buffer.size()) {
+                // Once all 16 Halton samples have converged on a truly static scene, hold the
+                // settled TAA buffer verbatim so edges never shimmer and idle ANSI frames cost 0 bytes.
+                screen.buffer = screen.taa_history;
+                screen.velocity.assign(screen.buffer.size(), Vec2f{});
+                screen.motion_hits.clear();
+                taa_prev_view = frame_vm;
+                taa_prev_jitter = taa_jitter;
+                break;
+            }
             const Mat4 to_previous = taa_prev_view * build_inv_view_matrix();
             screen.resolve_taa(&to_previous, screen.width * camera.n / camera.width, screen.height * camera.n,
-                               taa_jitter, taa_prev_jitter, [&](auto rows) { parallel_rows(screen.height, rows); });
+                               taa_jitter, taa_prev_jitter, [&](auto rows) { parallel_rows(screen.height, rows); }, taa_relit);
+            taa_relit = false;
             for (size_t i = 0; i < meshes.size(); ++i) {
                 auto& old = prev_meshes[i];
                 if (old.hash != meshes.geometry_hash(i) || old.positions.size() != meshes[i].vertices.size()) {
@@ -12607,11 +13314,19 @@ Renderer::composite_frame() {
         default:
             break;
     }
+    if (debug_view_mode != DebugView::Shaded)
+        apply_debug_view();
     composite_layers();
+    if (output == Output::Offscreen) {
+        screen.flatten_overlay_to_buffer();
+        auto tc1 = prof_now();
+        last_profile.fxaa_ms = prof_ms(tc0, tc1);
+        last_profile.presentation_skipped = false;
+        return;
+    }
     auto tc1 = prof_now();
     last_profile.fxaa_ms = prof_ms(tc0, tc1);
     last_profile.presentation_skipped = false;
-    if (output == Output::Offscreen) return;
     if (skip_busy_frames && async_io_enabled) {
         // Single producer: after observing an empty slot only this thread can fill it.
         // Do not encode a skipped frame: draw_band_raw advances the delta baseline.
@@ -12619,7 +13334,8 @@ Renderer::composite_frame() {
         if (io_running && io_has_pending) {
             screen.output_buf.clear();
             last_profile.ansi_bytes = 0;
-            last_profile.draw_band_ms = last_profile.io_ms = 0;
+            last_profile.draw_band_ms = 0;
+            last_profile.io_ms = io_last_write_ms.load(std::memory_order_relaxed);
             last_profile.presentation_skipped = true;
             return;
         }
@@ -12668,9 +13384,17 @@ Renderer::composite_frame() {
     int first = 0, last = draw_rows;
     if (match && cells && cells <= 100000) {
         const size_t pitch = (size_t)screen.width * 2;
+        const bool ov_cur = screen.has_overlay && screen.overlay_buffer.size() == screen.buffer.size();
+        const bool ov_prev = screen.prev_has_overlay && screen.prev_overlay_buffer.size() == screen.buffer.size();
         auto same_row = [&](int y) {
             const size_t i = (size_t)y * pitch;
-            return std::memcmp(screen.buffer.data()+i, screen.prev_buffer.data()+i, pitch*sizeof(Color)) == 0;
+            if (std::memcmp(screen.buffer.data()+i, screen.prev_buffer.data()+i, pitch*sizeof(Color)) != 0)
+                return false;
+            const bool rn = ov_cur && (size_t)y < screen.overlay_row_active.size() && screen.overlay_row_active[(size_t)y] != 0;
+            const bool rp = ov_prev && (size_t)y < screen.prev_overlay_row_active.size() && screen.prev_overlay_row_active[(size_t)y] != 0;
+            if (rn != rp) return false;
+            if (!rn) return true;
+            return std::memcmp(screen.overlay_buffer.data()+i, screen.prev_overlay_buffer.data()+i, pitch*sizeof(Color)) == 0;
         };
         while (first < last && same_row(first)) ++first;
         while (last > first && same_row(last-1)) --last;
@@ -12691,6 +13415,7 @@ Renderer::composite_frame() {
         draw_chunk_idx.store(0, std::memory_order_relaxed);
         dispatch_phase(WorkerPhase::DRAW_BANDS, [&] { run_draw_slice(num_threads); });
         screen.prev_encode_level = screen.adaptive_encode_level;
+        screen.prev_has_overlay = screen.has_overlay && screen.overlay_buffer.size() == screen.buffer.size();
         size_t total_len = 32 + scroll_prefix.size();
         for (int i = 0; i < draw_num_chunks; ++i)
             total_len += draw_band_bufs[(size_t)i].len;
@@ -12723,7 +13448,10 @@ Renderer::composite_frame() {
     auto tc2 = prof_now();
     last_profile.draw_band_ms = prof_ms(tc1, tc2);
     last_profile.ansi_bytes = screen.output_buf.size();
-    if (screen.output_buf.empty()) return;
+    if (screen.output_buf.empty()) {
+        last_profile.io_ms = 0.0;
+        return;
+    }
     bool handed_to_io = false;
     if (async_io_enabled) {
         std::unique_lock<std::mutex> lock(io_mtx);
@@ -12744,7 +13472,11 @@ Renderer::composite_frame() {
         screen.show();
     }
     auto tc3 = prof_now();
-    last_profile.io_ms = prof_ms(tc2, tc3);
+    const double submit_io_ms = prof_ms(tc2, tc3);
+    // Async presentation hands off the ANSI buffer to io_loop(); surface the latest measured write duration too.
+    last_profile.io_ms = handed_to_io
+        ? std::max(submit_io_ms, io_last_write_ms.load(std::memory_order_relaxed))
+        : submit_io_ms;
 }
 
 void
@@ -13187,6 +13919,8 @@ Renderer::launch() {
     {
         std::lock_guard<std::mutex> ilock(io_mtx);
         if (output == Output::Console && !io_running) {
+            io_last_write_ms.store(0.0, std::memory_order_relaxed);
+            io_had_recent_write.store(false, std::memory_order_relaxed);
             io_running = true;
             io_has_pending = false;
             io_writing = false;
@@ -13316,6 +14050,7 @@ using render_engine::Tile;
 using render_engine::ID;
 using render_engine::AA;
 using render_engine::TerminalProtocol;
+using render_engine::DebugView;
 using render_engine::Cell;
 using render_engine::Stopwatch;
 using render_engine::Key;

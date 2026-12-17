@@ -188,17 +188,36 @@ Layer2D::fill_rect(float nx, float ny, float nw, float nh, Vec3 bg) {
             set_cell(c, r, ' ', bg, bg);
 }
 void
+Layer2D::set_stroke(int sx, int sy) {
+    m_stroke_x = std::max(1, sx);
+    m_stroke_y = std::max(1, sy);
+}
+void
+Layer2D::set_stroke_for(TerminalProtocol proto, int base) {
+    const int by = std::max(1, base);
+    const bool tall = (proto == TerminalProtocol::Ansi || proto == TerminalProtocol::AnsiFull);
+    set_stroke(tall ? by * 2 : by, by);
+}
+void
 Layer2D::draw_border(float nx, float ny, float nw, float nh, Vec3 col) {
     int x = n2x(nx, m_width), y = n2x(ny, m_height), w = n2x(nw, m_width), h = n2x(nh, m_height);
     if (w <= 0 || h <= 0)
         return;
-    for (int i = std::max(0, -x); i < std::min(w, m_width - x); ++i) {
-        set_cell(x + i, y, ' ', col, col);
-        set_cell(x + i, y + h - 1, ' ', col, col);
-    }
-    for (int i = std::max(1, -y); i < std::min(h - 1, m_height - y); ++i) {
-        set_cell(x, y + i, ' ', col, col);
-        set_cell(x + w - 1, y + i, ' ', col, col);
+    const int tx = std::min(m_stroke_x, w);
+    const int ty = std::min(m_stroke_y, h);
+    const int x_end = std::min(m_width, x + w);
+    const int y_end = std::min(m_height, y + h);
+    for (int py = std::max(0, y); py < y_end; ++py) {
+        const bool y_edge = (py < y + ty || py >= y + h - ty);
+        if (y_edge) {
+            for (int px = std::max(0, x); px < x_end; ++px)
+                set_cell(px, py, ' ', col, col);
+        } else {
+            for (int px = std::max(0, x); px < std::min(x_end, x + tx); ++px)
+                set_cell(px, py, ' ', col, col);
+            for (int px = std::max(0, x + w - tx); px < x_end; ++px)
+                set_cell(px, py, ' ', col, col);
+        }
     }
 }
 
@@ -244,8 +263,11 @@ void
 Layer2D::draw_line(float nx0, float ny0, float nx1, float ny1, Vec3 col) {
     int x0 = n2x(nx0, m_width), y0 = n2x(ny0, m_height), x1 = n2x(nx1, m_width), y1 = n2x(ny1, m_height);
     int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1, dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1, err = dx + dy;
+    const int ox = m_stroke_x / 2, oy = m_stroke_y / 2;
     while (true) {
-        set_cell(x0, y0, ' ', col, col);
+        for (int bdy = 0; bdy < m_stroke_y; ++bdy)
+            for (int bdx = 0; bdx < m_stroke_x; ++bdx)
+                set_cell(x0 - ox + bdx, y0 - oy + bdy, ' ', col, col);
         if (x0 == x1 && y0 == y1)
             break;
         int e2 = 2 * err;
@@ -259,26 +281,39 @@ Layer2D::draw_line(float nx0, float ny0, float nx1, float ny1, Vec3 col) {
         }
     }
 }
-void
-Layer2D::composite_to(std::vector<Color>& t, int tw, int th) const {
-    if (!m_visible || tw <= 0 || th <= 0 || t.size() < (size_t)tw * th)
-        return;
-    const int w = std::min(m_width, tw), h = std::min(m_height, th);
+template<class Emit>
+static void
+layer2d_walk_pixels(const Cell* cells, int mw, int mh, int tw, int th, Emit&& emit) {
+    const int w = std::min(mw, tw), h = std::min(mh, th);
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) {
-            const auto& c = cell(x, y);
+            const auto& c = cells[(size_t)x + (size_t)y * mw];
             if (c.transparent) continue;
             const Color bg = pack_color(c.bg);
             if (!c.has_text || c.ch == ' ') {
-                t[(size_t)y * tw + x] = bg;
+                emit(x, y, bg);
                 continue;
             }
             const Color fg = pack_color(c.fg);
             const auto* rows = glyph_rows((unsigned char)c.ch);
             for (int dy = 0; dy < std::min(5, h - y); ++dy)
                 for (int dx = 0; dx < std::min(3, w - x); ++dx)
-                    t[(size_t)(y + dy) * tw + x + dx] = (rows[dy] & (0x80 >> dx)) ? fg : bg;
+                    emit(x + dx, y + dy, (rows[dy] & (0x80 >> dx)) ? fg : bg);
         }
+}
+void
+Layer2D::composite_to(std::vector<Color>& t, int tw, int th) const {
+    if (!m_visible || tw <= 0 || th <= 0 || t.size() < (size_t)tw * th)
+        return;
+    layer2d_walk_pixels(m_cells.data(), m_width, m_height, tw, th,
+                        [&](int x, int y, Color col) { t[(size_t)y * tw + x] = col; });
+}
+void
+Layer2D::composite_overlay(Screen& target) const {
+    if (!m_visible || target.width <= 0 || target.height <= 0)
+        return;
+    layer2d_walk_pixels(m_cells.data(), m_width, m_height, target.width, target.height,
+                        [&](int x, int y, Color col) { target.set_overlay_pixel(x, y, col); });
 }
 
 // ── TUI implementation ─────────────────────────────────────────
@@ -316,9 +351,11 @@ Button::draw(Layer2D& l) {
         (int)std::min<size_t>(m_text.size(), (INT32_MAX / 4) / size) * size + 2 * padding;
     m_button_h = m_explicit_size ? n2x(m_nh, m_layer_h) : size + 2 * padding;
     const int right = x + m_button_w, bottom = y + m_button_h;
+    const int bx = std::min(l.m_stroke_x, std::max(1, m_button_w / 2));
+    const int by = std::min(l.m_stroke_y, std::max(1, m_button_h / 2));
     for (int py = std::max(0, y); py < std::min(bottom, m_layer_h); ++py)
         for (int px = std::max(0, x); px < std::min(right, m_layer_w); ++px) {
-            const bool edge = px == x || px == right - 1 || py == y || py == bottom - 1;
+            const bool edge = px < x + bx || px >= right - bx || py < y + by || py >= bottom - by;
             const Vec3 color = edge ? m_fg : m_bg;
             l.set_cell(px, py, ' ', color, color);
         }

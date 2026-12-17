@@ -92,7 +92,13 @@ class Screen {
     static Vec2f halton_jitter(int index);
     static Vec2 halton_sequence(int index);
     std::string output_buf;
-    std::vector<Color> buffer;
+    std::vector<Color> buffer;         // 3D Scene framebuffer (0x00RRGGBB)
+    std::vector<Color> overlay_buffer; // Independent UI/Overlay plane (0 = transparent, 0xFF000000|rgb = opaque)
+    std::vector<uint8_t> overlay_row_active; // Per-console-row activity flag (width/2 x height/2 grid)
+    bool has_overlay = false;
+    void clear_overlay();
+    void set_overlay_pixel(int x, int y, Color rgb);
+    void flatten_overlay_to_buffer();
     std::vector<float> z_buffer;
     // Optional per-tile visibility attachment. Write only lanes that actually
     // committed depth, so transparent texels cannot steal motion from behind.
@@ -112,6 +118,7 @@ class Screen {
     int width = 0, height = 0;
     int color_diff_threshold = 0;
     int ansi_tolerance = 0; // Max per-channel deviation from a computed foreground/background color.
+    int adaptive_tol_boost = 0; // Transient adaptive encoder tolerance (does not force \x1b[2J clear).
     int adaptive_encode_level = 0; // 0 = quarter (2x2), 1 = half-block (1x2), 2 = full-block (1x1) without changing resolution
     TerminalProtocol protocol = TerminalProtocol::Ansi;
     bool SSAA = false, show_fps = false;
@@ -130,13 +137,16 @@ class Screen {
     bool prepare_draw(bool* out_clear = nullptr);
     std::vector<char> draw_scratch;
     std::vector<EncodedCell> prev_cells;
+    std::vector<Color> prev_overlay_buffer;
+    std::vector<uint8_t> prev_overlay_row_active;
+    bool prev_has_overlay = false;
     int prev_width = 0, taa_width = 0, prev_tolerance = 0, prev_encode_level = 0;
     TerminalProtocol prev_protocol = TerminalProtocol::Ansi;
     std::vector<Color> taa_history, aa_scratch;
     std::vector<float> taa_depth;
     std::vector<Vec2f> velocity;
     template<class RunRows>
-    void resolve_taa(const Mat4* current_to_previous, float fx, float fy, Vec2f jitter, Vec2f previous_jitter, RunRows run);
+    void resolve_taa(const Mat4* current_to_previous, float fx, float fy, Vec2f jitter, Vec2f previous_jitter, RunRows run, bool skip_history_blend = false);
     int taa_frame_count = 0;
 };
 

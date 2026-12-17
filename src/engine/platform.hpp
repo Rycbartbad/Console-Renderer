@@ -560,19 +560,37 @@ class InputState {
     void feed_key(Key k, bool is_down, char ch = 0) { feed_key((int)k, is_down, ch); }
 
     void feed_key(int key, bool is_down, char ch = 0) {
-        int idx = normalize_key(key);
+        feed_raw_key(normalize_key(key), is_down, ch);
+    }
+
+    // Feed an unnormalized virtual-key / slot index directly (used by Win32 VK polling
+    // so VK_NUMPAD1..VK_F11 [97..122] never collide with normalized ASCII 'a'..'z').
+    void feed_raw_key(int idx, bool is_down, char ch = 0) {
         if (idx < 0 || idx >= MAX_KEYS) return;
         const bool was_down = down[idx];
         if (is_down && !was_down) {
             down[idx] = true;
-            pressed[idx] = true;
-            Event ev;
-            ev.type = (idx >= (int)Key::MouseLeft) ? EventType::MouseDown : EventType::KeyDown;
-            ev.key = idx;
-            ev.ch = ch;
-            ev.x = mouse_x;
-            ev.y = mouse_y;
-            events.push_back(ev);
+            bool allow_press = true;
+            if (debounce_ms_val > 0) {
+                const auto now = std::chrono::steady_clock::now();
+                const auto prev = last_keydown[idx];
+                if (prev != std::chrono::steady_clock::time_point{} &&
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - prev).count() < debounce_ms_val) {
+                    allow_press = false;
+                } else {
+                    last_keydown[idx] = now;
+                }
+            }
+            if (allow_press) {
+                pressed[idx] = true;
+                Event ev;
+                ev.type = (idx >= (int)Key::MouseLeft) ? EventType::MouseDown : EventType::KeyDown;
+                ev.key = idx;
+                ev.ch = ch;
+                ev.x = mouse_x;
+                ev.y = mouse_y;
+                events.push_back(ev);
+            }
         } else if (!is_down && was_down) {
             down[idx] = false;
             released[idx] = true;
@@ -584,6 +602,9 @@ class InputState {
             events.push_back(ev);
         }
     }
+
+    void set_debounce_ms(int ms) { debounce_ms_val = ms > 0 ? ms : 0; }
+    [[nodiscard]] int debounce_ms() const { return debounce_ms_val; }
 
     void feed_mouse_pos(int x, int y) {
         if (!has_mouse) {
@@ -635,17 +656,17 @@ class InputState {
 #ifdef _WIN32
         if (!platform::console_has_focus()) {
             for (int i = 0; i < MAX_KEYS; ++i)
-                if (down[i]) feed_key(i, false);
+                if (down[i]) feed_raw_key(i, false);
             has_mouse = false;
             return;
         }
-        feed_key((int)Key::MouseLeft, (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
-        feed_key((int)Key::MouseRight, (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
-        feed_key((int)Key::MouseMiddle, (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+        feed_raw_key((int)Key::MouseLeft, (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+        feed_raw_key((int)Key::MouseRight, (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+        feed_raw_key((int)Key::MouseMiddle, (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
         for (int vk = 8; vk < 256; ++vk) {
             const bool is_down = (GetAsyncKeyState(vk) & 0x8000) != 0;
             char ch = (vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9') || vk == ' ' ? (char)vk : 0;
-            feed_key(vk, is_down, ch);
+            feed_raw_key(vk, is_down, ch);
         }
         POINT p{};
         if (GetCursorPos(&p)) feed_mouse_pos((int)p.x, (int)p.y);
@@ -759,6 +780,8 @@ class InputState {
     bool down[MAX_KEYS]{};
     bool pressed[MAX_KEYS]{};
     bool released[MAX_KEYS]{};
+    int debounce_ms_val = 0;
+    std::chrono::steady_clock::time_point last_keydown[MAX_KEYS]{};
     int mouse_x = 0, mouse_y = 0;
     int mouse_dx = 0, mouse_dy = 0;
     bool has_mouse = false;

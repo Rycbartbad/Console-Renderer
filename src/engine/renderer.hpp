@@ -1,6 +1,15 @@
 // ============================================================
 //  Renderer — main engine API
 // ============================================================
+enum class DebugView {
+    Shaded = 0,   // Standard lit PBR + postprocessing
+    Depth,        // Linearized inverse-Z depth heatmap
+    SSAO,         // Real ambient occlusion visibility buffer
+    Motion,       // TAA per-pixel optical flow vectors
+    Edges,        // Depth-gradient geometric silhouettes
+    ShadowMap,    // Light 0 unwrapped cubemap depth cross
+};
+
 class Renderer {
   public:
     enum class Output { Console, Offscreen };
@@ -19,6 +28,7 @@ class Renderer {
 
     void set_camera_pos(const Vec4& pos);
     void set_aa(AA mode);
+    [[nodiscard]] AA get_aa() const { return aa_mode; }
     void set_async_io(bool enabled);
     // Interactive mode: when a frame is queued, skip presentation, not rendering.
     // The default remains lossless for callers that need every submitted frame.
@@ -40,6 +50,8 @@ class Renderer {
         adaptive_ansi_enabled = enabled;
         if (!enabled) {
             screen.adaptive_encode_level = 0;
+            screen.adaptive_tol_boost = 0;
+            screen.color_diff_threshold = base_color_threshold;
             smooth_motion_cps = 0.0f;
         }
     }
@@ -67,8 +79,18 @@ class Renderer {
     void set_ibl(bool enabled, float intensity = 1.0f);
     void set_ibl_environment(std::shared_ptr<EnvironmentIBL> env);
     void set_exposure(float exposure);
+    void set_debug_view(DebugView view) { debug_view_mode = view; }
+    [[nodiscard]] DebugView debug_view() const { return debug_view_mode; }
     void toggle_fps();
     void set_hud_text(std::string text) { hud_text = std::move(text); }
+    void add_layer(const Layer2D* layer) {
+        if (layer && std::find(overlay_layers.begin(), overlay_layers.end(), layer) == overlay_layers.end())
+            overlay_layers.push_back(layer);
+    }
+    void remove_layer(const Layer2D* layer) {
+        overlay_layers.erase(std::remove(overlay_layers.begin(), overlay_layers.end(), layer), overlay_layers.end());
+    }
+    void clear_layers() { overlay_layers.clear(); }
     void set_target_fps(int fps);
     void set_thread_count(int total_threads);
     int get_thread_count() const { return num_threads + 1; }
@@ -150,6 +172,7 @@ class Renderer {
     void hiz_clear();
     bool hiz_test(float cx, float cy, float cz, float radius) const;
     void composite_layers();
+    void apply_debug_view();
 
     const Output output;
     Camera camera;
@@ -276,6 +299,10 @@ class Renderer {
     std::vector<const Vec4*> moving_positions;
     uint64_t previous_layout = 0;
     bool track_motion = false;
+    bool taa_relit = false;
+    int taa_static_frames = 0;
+    std::vector<Vec2f> motion_vis_buf;
+    std::chrono::steady_clock::time_point motion_vis_time{};
     Vec4 prev_cam_pos{ 1e9f, 1e9f, 1e9f, 1 };
     float prev_cam_ax = 1e9f, prev_cam_ay = 1e9f;
     bool scroll_compensation_enabled = false;
@@ -352,6 +379,8 @@ class Renderer {
     float hdr_exposure = 1.0f;
     std::shared_ptr<EnvironmentIBL> ibl_env = nullptr;
     std::string hud_text;
+    std::vector<const Layer2D*> overlay_layers;
+    DebugView debug_view_mode{ DebugView::Shaded };
     bool profiling_enabled = false;
     FrameProfile last_profile{};
     int m_target_fps = 0;

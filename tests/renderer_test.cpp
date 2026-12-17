@@ -178,10 +178,137 @@ static void ambient_occlusion() {
     assert(r.get_ssao().size() == 1 && std::isfinite(r.get_ssao()[0]));
 }
 
+static void debug_views() {
+    re::Renderer r(re::Renderer::Output::Offscreen);
+    r.set_resolution(64, 48);
+    r.set_aa(re::AA::TAA);
+    r.set_shadows(true, 128, 0.08f);
+    r.set_ssao(true, 1.5f, 1.0f, 8);
+    r.add_meshes({cube(5.0f), re::Mesh::Cube({0, -2, 6, 1}, 4.0f, {{120, 140, 160}}, re::Material::PBR())});
+    const auto l_id = r.add_lights({re::Light{{4, 6, 1, 1}, {255, 245, 220}, 60.0f}});
+    r.launch();
+
+    r.set_debug_view(re::DebugView::Shaded);
+    r.render_frame();
+    const auto shaded = r.get_screen()->buffer;
+
+    // Move camera + move light simultaneously: relit must not zero out optical flow / Motion view
+    r.set_camera_pos({0.35f, 0, 0, 1});
+    r.get_lights(l_id).front()->pos.x += 0.5f;
+    r.set_debug_view(re::DebugView::Motion);
+    r.render_frame();
+    assert(!r.get_screen()->motion_vectors().empty());
+    bool has_vivid_flow = false;
+    for (re::Color px : r.get_screen()->buffer) {
+        int cr = (px >> 16) & 255, cg = (px >> 8) & 255, cb = px & 255;
+        if (std::max({cr, cg, cb}) >= 90 && (std::max({cr, cg, cb}) - std::min({cr, cg, cb})) >= 30) {
+            has_vivid_flow = true;
+            break;
+        }
+    }
+    assert(has_vivid_flow);
+
+    for (auto v : {re::DebugView::Depth, re::DebugView::SSAO, re::DebugView::Motion, re::DebugView::Edges, re::DebugView::ShadowMap}) {
+        r.set_debug_view(v);
+        r.render_frame();
+        assert(r.debug_view() == v);
+        const auto& buf = r.get_screen()->buffer;
+        assert(buf.size() == 64u * 48u);
+        assert(buf != shaded);
+    }
+
+    // Returning to Shaded must leave TAA/SSAO intact without corruption
+    r.set_debug_view(re::DebugView::Shaded);
+    r.render_frame();
+    assert(r.get_screen()->get_taa_frame_count() >= 2);
+
+    // Static TAA must settle after 16 samples and produce bit-identical idle frames (zero shimmer)
+    for (int f = 0; f < 18; ++f) r.render_frame();
+    const auto settled_a = r.get_screen()->buffer;
+    r.render_frame();
+    const auto settled_b = r.get_screen()->buffer;
+    assert(settled_a == settled_b);
+
+    // Mode 5 (Edges) under ANSI must compensate 1:2 pixel aspect: 2px vertical border vs 1px horizontal border
+    re::Renderer er(re::Renderer::Output::Offscreen);
+    er.set_resolution(64, 48);
+    er.set_terminal_protocol(re::TerminalProtocol::Ansi);
+    er.set_aa(re::AA::NOAA);
+    er.set_ssao(false);
+    er.set_debug_view(re::DebugView::Edges);
+    er.add_meshes({cube(5.0f)});
+    er.launch();
+    er.render_frame();
+    int horiz_thick = 0, vert_thick = 0;
+    const auto& eb = er.get_screen()->buffer;
+    auto is_lit_edge = [](re::Color c) { return ((c >> 8) & 255) > 150; };
+    for (int y = 0; y < 48; ++y)
+        if (is_lit_edge(eb[(size_t)y * 64 + 32])) ++horiz_thick;
+    for (int x = 0; x < 64; ++x)
+        if (is_lit_edge(eb[(size_t)24 * 64 + (size_t)x])) ++vert_thick;
+    // Two silhouette crossings on a single centered cube: 1px vertically per edge (2 total), 2px horizontally per edge (4 total)
+    assert(horiz_thick == 2 && vert_thick == 4);
+
+    // TAA sky pixels (z == 0) compute rotational motion vectors during camera yaw rather than zeros
+    er.set_aa(re::AA::TAA);
+    er.set_debug_view(re::DebugView::Shaded);
+    er.render_frame();
+    er.get_camera()->a_x += 0.03f;
+    er.render_frame();
+    const auto sky_vel = er.get_screen()->motion_vectors().at(2 * 64 + 2);
+    assert(std::abs(sky_vel.u) > 0.2f);
+}
+
+static void pbr_tile_continuity() {
+    auto render_sphere = [](int threads) {
+        re::Renderer r(re::Renderer::Output::Offscreen);
+        r.set_resolution(192, 128);
+        r.set_thread_count(threads);
+        r.set_aa(re::AA::NOAA);
+        r.set_ssao(false);
+        r.set_shadows(false);
+        r.set_ibl(false);
+        r.set_dithering(false);
+        r.set_exposure(0.95f);
+        r.add_meshes({ re::Mesh::Sphere({0.0f, 3.2f, 0.0f, 1.0f}, 2.8f, 36, 24,
+                                        {{235, 195, 125}}, re::Material::PBR(0.85f, 0.22f)) });
+        r.add_lights({ re::Light{{10.0f, 14.0f, 9.0f, 1.0f}, {255, 244, 224}, 950.0f} });
+        r.get_camera()->pos = {4.2f, 4.2f, 3.5f, 1.0f};
+        r.get_camera()->a_y = 0.22f;
+        r.get_camera()->a_x = -2.28f;
+        r.launch();
+        r.render_frame();
+        return std::pair<std::vector<re::Color>, std::vector<float>>{
+            r.get_screen()->buffer, r.get_screen()->z_buffer
+        };
+    };
+    const auto [b1, z1] = render_sphere(1);
+    const auto [b8, z8] = render_sphere(8);
+    (void)z1;
+    const int w = 192, h = 128;
+    for (int i = 0; i < w * h; ++i) {
+        int g1 = (b1[i] >> 8) & 255, g8 = (b8[i] >> 8) & 255;
+        assert(std::abs(g1 - g8) <= 2);
+    }
+    for (int x = 2; x < w - 2; ++x) {
+        int trough_rows = 0;
+        for (int y = 2; y < h - 2; ++y) {
+            if (z8[y * w + x] <= 0.0f || z8[y * w + x - 1] <= 0.0f || z8[y * w + x + 1] <= 0.0f) continue;
+            int gm = (b8[y * w + x - 1] >> 8) & 255;
+            int g0 = (b8[y * w + x] >> 8) & 255;
+            int gp = (b8[y * w + x + 1] >> 8) & 255;
+            if (g0 > 80 && (gm - 2 * g0 + gp) > 6) ++trough_rows;
+        }
+        assert(trough_rows < 6);
+    }
+}
+
 int main() {
     motion_vectors();
     ambient_occlusion();
     stable_groups();
     render_and_restart();
     split_mesh();
+    debug_views();
+    pbr_tile_continuity();
 }

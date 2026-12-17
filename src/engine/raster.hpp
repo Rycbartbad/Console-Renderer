@@ -277,6 +277,11 @@ class Layer2D {
     void set_visible(bool v) { m_visible = v; }
     bool visible() const { return m_visible; }
     void clear(Vec3 bg = Vec3(0, 0, 0));
+    // Stroke size (in layer pixels) used by draw_border, draw_line, and Button borders.
+    void set_stroke(int sx, int sy);
+    void set_stroke_for(TerminalProtocol proto, int base = 1);
+    int stroke_x() const { return m_stroke_x; }
+    int stroke_y() const { return m_stroke_y; }
     // Pixel coordinates: space paints bg; a character anchors a 3x5 bitmap at (x,y).
     void set_cell(int x, int y, char ch, Vec3 fg = Vec3(255, 255, 255), Vec3 bg = Vec3(0, 0, 0));
     void fill_rect(float nx, float ny, float nw, float nh, Vec3 bg);
@@ -291,12 +296,14 @@ class Layer2D {
     const Cell& cell(int x, int y) const { return m_cells[(size_t)x + (size_t)y * m_width]; }
     Cell& cell(int x, int y) { return m_cells[(size_t)x + (size_t)y * m_width]; }
     void composite_to(std::vector<Color>& target, int tw, int th) const;
+    void composite_overlay(Screen& target) const;
 
   private:
     friend class Button;
     friend class Label;
     void text_pixels(int x, int y, const std::string& text, Vec3 fg, const Vec3* bg, int size, int right, int bottom);
     int m_width, m_height, m_z;
+    int m_stroke_x = 1, m_stroke_y = 1;
     bool m_visible = true;
     std::vector<Cell> m_cells;
 };

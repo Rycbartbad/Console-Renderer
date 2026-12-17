@@ -217,6 +217,30 @@ input_api() {
     Renderer off(Renderer::Output::Offscreen);
     off.input().feed_key(Key::Space, true, ' ');
     CHECK(off.poll_event(ev) && ev.type == EventType::KeyDown && ev.key == (int)Key::Space);
+
+    // Win32 virtual-key polling must not fold VK_NUMPAD1..VK_F11 (97..122) into 'A'..'Z'
+    InputState raw;
+    raw.begin_frame();
+    raw.feed_raw_key('V', true, 'V');
+    raw.feed_raw_key(118, false); // VK_F7 == 'v'
+    CHECK(raw.is_key_down('V') && raw.is_key_pressed('V'));
+    CHECK(raw.poll_event(ev) && ev.type == EventType::KeyDown && ev.key == 'V');
+    CHECK(!raw.poll_event(ev));
+    raw.begin_frame();
+    raw.feed_raw_key('V', true, 'V'); // held across frames: must not re-trigger KeyDown
+    raw.feed_raw_key(118, false);
+    CHECK(raw.is_key_down('V') && !raw.is_key_pressed('V') && !raw.poll_event(ev));
+
+    // Cooldown debounce suppresses rapid bounce edges within debounce_ms while keeping down[] live
+    raw.set_debounce_ms(100);
+    raw.begin_frame();
+    raw.feed_raw_key('H', true, 'H');
+    CHECK(raw.is_key_pressed('H') && raw.is_key_down('H'));
+    raw.begin_frame();
+    raw.feed_raw_key('H', false);
+    raw.begin_frame();
+    raw.feed_raw_key('H', true, 'H'); // immediate bounce within 100ms
+    CHECK(raw.is_key_down('H') && !raw.is_key_pressed('H') && !raw.poll_event(ev));
 }
 
 int main() {

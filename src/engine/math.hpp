@@ -15,15 +15,24 @@ lerp(const T& a, const T& b, float t) {
     return a + (b - a) * t;
 }
 
-// Fast inverse sqrt (one Newton iteration, ~4x faster than 1/sqrtf)
+// Fast inverse sqrt (SSE2 rsqrt + Newton step matches AVX2 rsqrt_nr full-float precision)
 [[nodiscard]] inline float
 fast_rsqrt(float x) {
+#if RENDER_ENGINE_HAS_SSE2
+    const __m128 vx = _mm_set_ss(x);
+    const __m128 vy = _mm_rsqrt_ss(vx);
+    const __m128 vhalf = _mm_mul_ss(_mm_set_ss(0.5f), vx);
+    const __m128 vres = _mm_mul_ss(vy, _mm_sub_ss(_mm_set_ss(1.5f), _mm_mul_ss(vhalf, _mm_mul_ss(vy, vy))));
+    return _mm_cvtss_f32(vres);
+#else
     float h = 0.5f * x;
     uint32_t i = std::bit_cast<uint32_t>(x);
     i = 0x5f3759df - (i >> 1);
     x = std::bit_cast<float>(i);
     x *= (1.5f - h * x * x);
+    x *= (1.5f - h * x * x);
     return x;
+#endif
 }
 
 [[nodiscard]] inline int

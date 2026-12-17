@@ -49,6 +49,45 @@ Screen::clear() {
     const size_t count = width > 0 && height > 0 ? (size_t)width * (size_t)height : 0;
     buffer.assign(count, 0);
     z_buffer.assign(count, 0);
+    clear_overlay();
+}
+
+void
+Screen::clear_overlay() {
+    if (!overlay_buffer.empty())
+        std::fill(overlay_buffer.begin(), overlay_buffer.end(), 0);
+    if (!overlay_row_active.empty())
+        std::fill(overlay_row_active.begin(), overlay_row_active.end(), 0);
+    has_overlay = false;
+}
+
+void
+Screen::set_overlay_pixel(int x, int y, Color rgb) {
+    if (x < 0 || x >= width || y < 0 || y >= height)
+        return;
+    const size_t pc = (size_t)width * (size_t)height;
+    if (overlay_buffer.size() != pc)
+        overlay_buffer.assign(pc, 0);
+    const size_t rows = (size_t)(height / 2);
+    if (overlay_row_active.size() != rows)
+        overlay_row_active.assign(rows, 0);
+    overlay_buffer[(size_t)y * (size_t)width + (size_t)x] = 0xFF000000u | (rgb & 0xFFFFFFu);
+    has_overlay = true;
+    const size_t cy = (size_t)(y >> 1);
+    if (cy < rows)
+        overlay_row_active[cy] = 1;
+}
+
+void
+Screen::flatten_overlay_to_buffer() {
+    if (!has_overlay || overlay_buffer.size() != buffer.size())
+        return;
+    const size_t n = buffer.size();
+    for (size_t i = 0; i < n; ++i) {
+        const Color ov = overlay_buffer[i];
+        if (ov & 0xFF000000u)
+            buffer[i] = ov & 0xFFFFFFu;
+    }
 }
 
 struct U8AnsiLut {
@@ -206,7 +245,7 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
             emit_bg(bg);
         }
     };
-    const int tolerance = std::clamp(ansi_tolerance, 0, 32);
+    const int tolerance = std::clamp(ansi_tolerance + adaptive_tol_boost, 0, 32);
     auto near_color = [](Color a, Color b, int limit) {
         if (a == b) return true;
         if (!limit || b > 0xffffffu) return false;
@@ -242,13 +281,25 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
                (Color)((sb * 21846) >> 16);
     };
     const bool use_cell_cache = (prev_cells.size() == (size_t)cols * (size_t)(height / 2));
+    const bool ov_cur = has_overlay && overlay_buffer.size() == (size_t)w * (size_t)height;
+    const bool ov_prev = !full && prev_has_overlay && prev_overlay_buffer.size() == (size_t)w * (size_t)height;
     auto cell_is_solid = [](const EncodedCell& e) { return e.mask == 0 || e.mask == 15; };
     auto cell_solid_color = [](const EncodedCell& e) { return e.mask == 0 ? e.bg : e.fg; };
-    auto cell_matches = [&](const EncodedCell& a, const EncodedCell& b) {
+    auto cell_matches_tol = [&](const EncodedCell& a, const EncodedCell& b, int limit) {
         if (b.mask == 255) return false;
         if (cell_is_solid(a) && cell_is_solid(b))
-            return cell_solid_color(a) == cell_solid_color(b);
-        return a.mask == b.mask && a.fg == b.fg && a.bg == b.bg;
+            return near_color(cell_solid_color(a), cell_solid_color(b), limit);
+        if (a.mask == b.mask)
+            return near_color(a.fg, b.fg, limit) && near_color(a.bg, b.bg, limit);
+        if (a.mask == (uint8_t)(b.mask ^ 15))
+            return near_color(a.fg, b.bg, limit) && near_color(a.bg, b.fg, limit);
+        return false;
+    };
+    auto avg4_color = [](Color c0, Color c1, Color c2, Color c3) -> Color {
+        const int r = (int)((c0 >> 16) & 0xFF) + (int)((c1 >> 16) & 0xFF) + (int)((c2 >> 16) & 0xFF) + (int)((c3 >> 16) & 0xFF);
+        const int g = (int)((c0 >> 8) & 0xFF) + (int)((c1 >> 8) & 0xFF) + (int)((c2 >> 8) & 0xFF) + (int)((c3 >> 8) & 0xFF);
+        const int b = (int)(c0 & 0xFF) + (int)(c1 & 0xFF) + (int)(c2 & 0xFF) + (int)(c3 & 0xFF);
+        return ((Color)(r >> 2) << 16) | ((Color)(g >> 2) << 8) | (Color)(b >> 2);
     };
 
     const bool resharpen = !full && (adaptive_encode_level < prev_encode_level);
@@ -261,7 +312,19 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
         const Color* bottom = top + w;
         Color* old_top = prev_buffer.size() == buffer.size() ? prev_buffer.data() + offset : nullptr;
         Color* old_bottom = old_top ? old_top + w : nullptr;
-        if (!full && !resharpen && std::memcmp(top, old_top, (size_t)w * 2 * sizeof(Color)) == 0) continue;
+        const bool row_ov_now = ov_cur && (size_t)y < overlay_row_active.size() && overlay_row_active[(size_t)y] != 0;
+        const bool row_ov_prev = ov_prev && (size_t)y < prev_overlay_row_active.size() && prev_overlay_row_active[(size_t)y] != 0;
+        const Color* ov_top = row_ov_now ? overlay_buffer.data() + offset : nullptr;
+        const Color* ov_bot = ov_top ? ov_top + w : nullptr;
+        Color* old_ov_top = prev_overlay_buffer.size() == buffer.size() ? prev_overlay_buffer.data() + offset : nullptr;
+        Color* old_ov_bot = old_ov_top ? old_ov_top + w : nullptr;
+
+        if (!full && !resharpen && old_top && std::memcmp(top, old_top, (size_t)w * 2 * sizeof(Color)) == 0) {
+            if (!row_ov_now && !row_ov_prev) continue;
+            if (row_ov_now && row_ov_prev && old_ov_top &&
+                std::memcmp(ov_top, old_ov_top, (size_t)w * 2 * sizeof(Color)) == 0)
+                continue;
+        }
         int cursor = -1;
         auto position = [&](int col) {
             if (cursor == col) return;
@@ -277,11 +340,27 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
             }
             cursor = col;
         };
-        auto emit_solid_cells = [&](Color c, int col_begin, int run) {
+        auto emit_solid_raw_tol = [&](Color c, int run, int tol, Color& emitted_fg, Color& emitted_bg, uint8_t& emitted_mask) {
+            if (last_bg == c || (tol && near_color(c, last_bg, tol))) {
+                write_spans_raw(dst, run);
+                emitted_fg = 0u; emitted_bg = last_bg; emitted_mask = 0;
+            } else if (run <= 7 && (last_fg == c || (tol && near_color(c, last_fg, tol)))) {
+                for (int i = 0; i < run; ++i) {
+                    std::memcpy(dst, kQuadGlyphs[15], 4);
+                    dst += 3;
+                }
+                emitted_fg = last_fg; emitted_bg = 0u; emitted_mask = 15;
+            } else {
+                emit_bg(c);
+                write_spans_raw(dst, run);
+                emitted_fg = 0u; emitted_bg = c; emitted_mask = 0;
+            }
+        };
+        auto emit_solid_cells_tol = [&](Color c, int col_begin, int run, int tol) {
             if (full || !use_cell_cache) {
                 position(col_begin);
                 Color efg = 0, ebg = 0; uint8_t emask = 0;
-                emit_solid_raw(c, run, efg, ebg, emask);
+                emit_solid_raw_tol(c, run, tol, efg, ebg, emask);
                 cursor = col_begin + run;
                 if (use_cell_cache) {
                     EncodedCell ec{ efg, ebg, emask };
@@ -293,35 +372,34 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
             while (k < run) {
                 while (k < run) {
                     const EncodedCell& pc = prev_cells[row_cell_off + (size_t)(col_begin + k)];
-                    if (pc.mask != 255 && cell_is_solid(pc) && cell_solid_color(pc) == c) { ++k; continue; }
+                    if (pc.mask != 255 && cell_is_solid(pc) && near_color(cell_solid_color(pc), c, tol)) { ++k; continue; }
                     break;
                 }
                 if (k >= run) break;
                 int sub_b = k;
                 while (k < run) {
                     const EncodedCell& pc = prev_cells[row_cell_off + (size_t)(col_begin + k)];
-                    if (pc.mask != 255 && cell_is_solid(pc) && cell_solid_color(pc) == c) break;
+                    if (pc.mask != 255 && cell_is_solid(pc) && near_color(cell_solid_color(pc), c, tol)) break;
                     ++k;
                 }
                 int sub_run = k - sub_b;
                 position(col_begin + sub_b);
                 Color efg = 0, ebg = 0; uint8_t emask = 0;
-                emit_solid_raw(c, sub_run, efg, ebg, emask);
+                emit_solid_raw_tol(c, sub_run, tol, efg, ebg, emask);
                 cursor = col_begin + k;
                 EncodedCell ec{ efg, ebg, emask };
                 for (int j = sub_b; j < k; ++j) prev_cells[row_cell_off + (size_t)(col_begin + j)] = ec;
             }
         };
-        auto emit_quad = [&](int col, Color c0, Color c1, Color c2, Color c3) {
-            if (adaptive_encode_level >= 2) {
-                const int ar = (int)((c0 >> 16) & 0xFF) + (int)((c1 >> 16) & 0xFF) + (int)((c2 >> 16) & 0xFF) + (int)((c3 >> 16) & 0xFF);
-                const int ag = (int)((c0 >> 8) & 0xFF) + (int)((c1 >> 8) & 0xFF) + (int)((c2 >> 8) & 0xFF) + (int)((c3 >> 8) & 0xFF);
-                const int ab = (int)(c0 & 0xFF) + (int)(c1 & 0xFF) + (int)(c2 & 0xFF) + (int)(c3 & 0xFF);
-                const Color avg4 = ((Color)(ar >> 2) << 16) | ((Color)(ag >> 2) << 8) | (Color)(ab >> 2);
-                emit_solid_cells(avg4, col, 1);
+        auto emit_quad_ex = [&](int col, Color c0, Color c1, Color c2, Color c3, int enc_level, int tol) {
+            if (enc_level >= 2) {
+                emit_solid_cells_tol(avg4_color(c0, c1, c2, c3), col, 1, tol);
                 return;
             }
-            if (adaptive_encode_level == 1) {
+            const int solid_tol = (enc_level == 1)
+                ? std::max(24, tol * 3)
+                : (tol > 0 ? std::min(18, tol * 2 + 2) : 0);
+            if (enc_level == 1) {
                 Color fg = pack_avg((int)((c0 >> 16) & 0xFF) + (int)((c1 >> 16) & 0xFF),
                                     (int)((c0 >> 8) & 0xFF) + (int)((c1 >> 8) & 0xFF),
                                     (int)(c0 & 0xFF) + (int)(c1 & 0xFF), 2);
@@ -329,15 +407,15 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
                                     (int)((c2 >> 8) & 0xFF) + (int)((c3 >> 8) & 0xFF),
                                     (int)(c2 & 0xFF) + (int)(c3 & 0xFF), 2);
                 int mask = 3; // 0011: top two pixels (▀)
-                if (fg == bg || (tolerance && near_color(fg, bg, tolerance))) {
-                    emit_solid_cells(fg, col, 1);
+                if (fg == bg || (solid_tol && near_color(fg, bg, solid_tol))) {
+                    emit_solid_cells_tol(avg4_color(c0, c1, c2, c3), col, 1, tol);
                     return;
                 }
-                if (tolerance) {
-                    const bool keep_fg = near_color(fg, last_fg, tolerance);
-                    const bool keep_bg = near_color(bg, last_bg, tolerance);
-                    const bool flip_fg = near_color(fg, last_bg, tolerance);
-                    const bool flip_bg = near_color(bg, last_fg, tolerance);
+                if (tol) {
+                    const bool keep_fg = near_color(fg, last_fg, tol);
+                    const bool keep_bg = near_color(bg, last_bg, tol);
+                    const bool flip_fg = near_color(fg, last_bg, tol);
+                    const bool flip_bg = near_color(bg, last_fg, tol);
                     if (flip_fg + flip_bg > keep_fg + keep_bg) {
                         std::swap(fg, bg); mask ^= 15;
                         if (flip_bg) fg = last_fg;
@@ -350,7 +428,7 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
                     std::swap(fg, bg); mask ^= 15;
                 }
                 EncodedCell target{ fg, bg, (uint8_t)mask };
-                if (!full && use_cell_cache && cell_matches(target, prev_cells[row_cell_off + (size_t)col]))
+                if (!full && use_cell_cache && cell_matches_tol(target, prev_cells[row_cell_off + (size_t)col], tol))
                     return;
                 position(col);
                 emit_fg_bg(fg, bg);
@@ -416,18 +494,18 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
                 bg = pack_avg(br, bg_c, bb, bc);
             }
             if (fg == bg || mask == 0 || mask == 15) {
-                emit_solid_cells(mask ? fg : bg, col, 1);
+                emit_solid_cells_tol(mask ? fg : bg, col, 1, tol);
                 return;
             }
-            if (tolerance) {
-                if (near_color(fg, bg, tolerance)) {
-                    emit_solid_cells(fg, col, 1);
-                    return;
-                }
-                const bool keep_fg = near_color(fg, last_fg, tolerance);
-                const bool keep_bg = near_color(bg, last_bg, tolerance);
-                const bool flip_fg = near_color(fg, last_bg, tolerance);
-                const bool flip_bg = near_color(bg, last_fg, tolerance);
+            if (solid_tol && near_color(fg, bg, solid_tol)) {
+                emit_solid_cells_tol(avg4_color(c0, c1, c2, c3), col, 1, tol);
+                return;
+            }
+            if (tol) {
+                const bool keep_fg = near_color(fg, last_fg, tol);
+                const bool keep_bg = near_color(bg, last_bg, tol);
+                const bool flip_fg = near_color(fg, last_bg, tol);
+                const bool flip_bg = near_color(bg, last_fg, tol);
                 if (flip_fg + flip_bg > keep_fg + keep_bg) {
                     std::swap(fg, bg); mask ^= 15;
                     if (flip_bg) fg = last_fg;
@@ -440,7 +518,7 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
                 std::swap(fg, bg); mask ^= 15;
             }
             EncodedCell target{ fg, bg, (uint8_t)mask };
-            if (!full && use_cell_cache && cell_matches(target, prev_cells[row_cell_off + (size_t)col]))
+            if (!full && use_cell_cache && cell_matches_tol(target, prev_cells[row_cell_off + (size_t)col], tol))
                 return;
             position(col);
             emit_fg_bg(fg, bg);
@@ -448,6 +526,12 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
             dst += 3;
             cursor = col + 1;
             if (use_cell_cache) prev_cells[row_cell_off + (size_t)col] = target;
+        };
+        auto emit_quad = [&](int col, Color c0, Color c1, Color c2, Color c3) {
+            emit_quad_ex(col, c0, c1, c2, c3, adaptive_encode_level, tolerance);
+        };
+        auto emit_solid_cells = [&](Color c, int col_begin, int run) {
+            emit_solid_cells_tol(c, col_begin, run, tolerance);
         };
         auto dirty_mask = [&](int start, int count) {
             uint32_t bits = 0;
@@ -501,7 +585,41 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
                 std::memcpy(old_bottom + 2*first, bottom + 2*first, bytes);
             }
         };
-        if (full || resharpen) {
+        if (row_ov_now || row_ov_prev) {
+            for (int col = 0; col < cols; ++col) {
+                const int px = 2 * col;
+                const Color o0 = row_ov_now ? ov_top[px] : 0u;
+                const Color o1 = row_ov_now ? ov_top[px + 1] : 0u;
+                const Color o2 = row_ov_now ? ov_bot[px] : 0u;
+                const Color o3 = row_ov_now ? ov_bot[px + 1] : 0u;
+                const Color p0 = (row_ov_prev && old_ov_top) ? old_ov_top[px] : 0u;
+                const Color p1 = (row_ov_prev && old_ov_top) ? old_ov_top[px + 1] : 0u;
+                const Color p2 = (row_ov_prev && old_ov_bot) ? old_ov_bot[px] : 0u;
+                const Color p3 = (row_ov_prev && old_ov_bot) ? old_ov_bot[px + 1] : 0u;
+                const bool ov_same = (o0 == p0 && o1 == p1 && o2 == p2 && o3 == p3);
+                const bool sc_same = (!full && !resharpen && old_top) && (thresh == 0
+                    ? (load_u64_unaligned(top + px) == load_u64_unaligned(old_top + px) &&
+                       load_u64_unaligned(bottom + px) == load_u64_unaligned(old_bottom + px))
+                    : (near_color(top[px], old_top[px], thresh) && near_color(top[px + 1], old_top[px + 1], thresh) &&
+                       near_color(bottom[px], old_bottom[px], thresh) && near_color(bottom[px + 1], old_bottom[px + 1], thresh)));
+                if (!full && !resharpen && ov_same && sc_same)
+                    continue;
+                const Color a = top[px], b = top[px + 1], c = bottom[px], d = bottom[px + 1];
+                if ((o0 | o1 | o2 | o3) & 0xFF000000u) {
+                    const Color f0 = (o0 & 0xFF000000u) ? (o0 & 0xFFFFFFu) : a;
+                    const Color f1 = (o1 & 0xFF000000u) ? (o1 & 0xFFFFFFu) : b;
+                    const Color f2 = (o2 & 0xFF000000u) ? (o2 & 0xFFFFFFu) : c;
+                    const Color f3 = (o3 & 0xFF000000u) ? (o3 & 0xFFFFFFu) : d;
+                    emit_quad_ex(col, f0, f1, f2, f3, 0, 0);
+                } else {
+                    emit_quad(col, a, b, c, d);
+                }
+                if (!full && thresh > 0 && old_top) {
+                    old_top[px] = a; old_top[px + 1] = b;
+                    old_bottom[px] = c; old_bottom[px + 1] = d;
+                }
+            }
+        } else if (full || resharpen) {
             span(0, cols);
         } else {
             int begin = -1;
@@ -523,6 +641,14 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
         }
         if (old_top && (full || thresh == 0))
             std::memcpy(old_top, top, (size_t)w * 2 * sizeof(Color));
+        if (old_ov_top && (full || row_ov_now || row_ov_prev)) {
+            if (row_ov_now)
+                std::memcpy(old_ov_top, ov_top, (size_t)w * 2 * sizeof(Color));
+            else if (row_ov_prev)
+                std::memset(old_ov_top, 0, (size_t)w * 2 * sizeof(Color));
+        }
+        if ((size_t)y < prev_overlay_row_active.size())
+            prev_overlay_row_active[(size_t)y] = row_ov_now ? 1 : 0;
     }
     return (size_t)(dst - base_ptr);
 }
@@ -555,6 +681,14 @@ Screen::prepare_draw(bool* out_clear) {
             prev_cells.assign((size_t)(width / 2) * (size_t)(height / 2), EncodedCell{});
         else
             prev_cells.clear();
+        prev_overlay_buffer.clear();
+        prev_overlay_row_active.clear();
+        prev_has_overlay = false;
+    }
+    if (has_overlay || prev_has_overlay) {
+        if (prev_overlay_buffer.size() != pc) prev_overlay_buffer.assign(pc, 0);
+        const size_t rows = (size_t)(height / 2);
+        if (prev_overlay_row_active.size() != rows) prev_overlay_row_active.assign(rows, 0);
     }
     return full;
 }
@@ -631,6 +765,30 @@ Screen::apply_terminal_scroll(int d_cols, int d_rows, std::string& out_prefix) {
             }
         }
         prev_cells.swap(next_cells);
+    }
+
+    // Shift the previously presented Overlay plane cleanly along with the terminal scroll,
+    // so stale scrolled UI smears are cleared and stationary UI redraws crisply in place.
+    if (prev_has_overlay && prev_overlay_buffer.size() == pc) {
+        std::vector<Color> next_ov(pc, 0);
+        std::vector<uint8_t> next_ov_rows((size_t)rows, 0);
+        for (int y = 0; y < height; ++y) {
+            const int sy = y - dy_px;
+            if (sy < 0 || sy >= height) continue;
+            const Color* src_row = prev_overlay_buffer.data() + (size_t)sy * (size_t)width;
+            Color* dst_row = next_ov.data() + (size_t)y * (size_t)width;
+            bool row_active = false;
+            for (int x = 0; x < width; ++x) {
+                const int sx = x - dx_px;
+                const Color v = (sx >= 0 && sx < width) ? src_row[sx] : 0u;
+                dst_row[x] = v;
+                if (v) row_active = true;
+            }
+            if (row_active && (size_t)(y / ch) < next_ov_rows.size())
+                next_ov_rows[(size_t)(y / ch)] = 1;
+        }
+        prev_overlay_buffer.swap(next_ov);
+        prev_overlay_row_active.swap(next_ov_rows);
     }
     return true;
 }
@@ -718,18 +876,32 @@ Screen::draw_kitty() {
     }
     bool need_clear = false;
     const bool full = prepare_draw(&need_clear);
-    if (!full && std::memcmp(buffer.data(), prev_buffer.data(), buffer.size() * sizeof(Color)) == 0) {
+    const size_t pc = buffer.size();
+    const bool ov_cur = has_overlay && overlay_buffer.size() == pc;
+    const bool ov_prev = !full && prev_has_overlay && prev_overlay_buffer.size() == pc;
+    auto ov_same = [&]() {
+        if (ov_cur != ov_prev) return false;
+        if (!ov_cur) return true;
+        return std::memcmp(overlay_buffer.data(), prev_overlay_buffer.data(), pc * sizeof(Color)) == 0;
+    };
+    if (!full && std::memcmp(buffer.data(), prev_buffer.data(), pc * sizeof(Color)) == 0 && ov_same()) {
         output_buf.clear();
         return;
     }
-    std::memcpy(prev_buffer.data(), buffer.data(), buffer.size() * sizeof(Color));
+    std::memcpy(prev_buffer.data(), buffer.data(), pc * sizeof(Color));
+    if (ov_cur && prev_overlay_buffer.size() == pc)
+        std::memcpy(prev_overlay_buffer.data(), overlay_buffer.data(), pc * sizeof(Color));
+    else if (!prev_overlay_buffer.empty())
+        std::fill(prev_overlay_buffer.begin(), prev_overlay_buffer.end(), 0);
+    prev_has_overlay = ov_cur;
 
-    // Pack 0x00RRGGBB -> tightly packed 24-bit RGB bytes
-    const size_t rgb_bytes = buffer.size() * 3u;
+    // Pack 0x00RRGGBB -> tightly packed 24-bit RGB bytes (compositing Overlay over Scene)
+    const size_t rgb_bytes = pc * 3u;
     if (draw_scratch.size() < rgb_bytes) draw_scratch.resize(rgb_bytes);
     uint8_t* dst = (uint8_t*)draw_scratch.data();
-    for (size_t i = 0; i < buffer.size(); ++i) {
-        Color c = buffer[i];
+    for (size_t i = 0; i < pc; ++i) {
+        const Color ov = ov_cur ? overlay_buffer[i] : 0u;
+        Color c = (ov & 0xFF000000u) ? (ov & 0xFFFFFFu) : buffer[i];
         dst[i * 3 + 0] = (uint8_t)((c >> 16) & 0xFF);
         dst[i * 3 + 1] = (uint8_t)((c >> 8) & 0xFF);
         dst[i * 3 + 2] = (uint8_t)(c & 0xFF);
@@ -786,21 +958,34 @@ Screen::draw_sixel() {
     }
     bool need_clear = false;
     const bool full = prepare_draw(&need_clear);
-    if (!full && std::memcmp(buffer.data(), prev_buffer.data(), buffer.size() * sizeof(Color)) == 0) {
+    const size_t pc = (size_t)width * (size_t)height;
+    const bool ov_cur = has_overlay && overlay_buffer.size() == pc;
+    const bool ov_prev = !full && prev_has_overlay && prev_overlay_buffer.size() == pc;
+    auto ov_same = [&]() {
+        if (ov_cur != ov_prev) return false;
+        if (!ov_cur) return true;
+        return std::memcmp(overlay_buffer.data(), prev_overlay_buffer.data(), pc * sizeof(Color)) == 0;
+    };
+    if (!full && std::memcmp(buffer.data(), prev_buffer.data(), pc * sizeof(Color)) == 0 && ov_same()) {
         output_buf.clear();
         return;
     }
-    std::memcpy(prev_buffer.data(), buffer.data(), buffer.size() * sizeof(Color));
+    std::memcpy(prev_buffer.data(), buffer.data(), pc * sizeof(Color));
+    if (ov_cur && prev_overlay_buffer.size() == pc)
+        std::memcpy(prev_overlay_buffer.data(), overlay_buffer.data(), pc * sizeof(Color));
+    else if (!prev_overlay_buffer.empty())
+        std::fill(prev_overlay_buffer.begin(), prev_overlay_buffer.end(), 0);
+    prev_has_overlay = ov_cur;
 
     // Adaptive 256-color Median-Cut quantization over 5:5:5 RGB histogram + 4x4 Bayer dither.
-    const size_t pc = (size_t)width * (size_t)height;
     if (draw_scratch.size() < pc) draw_scratch.resize(pc);
     uint8_t* qidx = (uint8_t*)draw_scratch.data();
 
     struct HistBin { uint16_t rgb555; uint32_t count; };
     std::vector<uint32_t> hist(32768, 0);
     for (size_t i = 0; i < pc; ++i) {
-        Color c = buffer[i];
+        const Color ov = ov_cur ? overlay_buffer[i] : 0u;
+        Color c = (ov & 0xFF000000u) ? (ov & 0xFFFFFFu) : buffer[i];
         uint16_t k = (uint16_t)((((c >> 19) & 31u) << 10) | (((c >> 11) & 31u) << 5) | ((c >> 3) & 31u));
         hist[k]++;
     }
@@ -892,10 +1077,12 @@ Screen::draw_sixel() {
     };
     for (int y = 0; y < height; ++y) {
         const Color* row = buffer.data() + (size_t)y * (size_t)width;
+        const Color* ov_row = ov_cur ? overlay_buffer.data() + (size_t)y * (size_t)width : nullptr;
         uint8_t* qrow = qidx + (size_t)y * (size_t)width;
         const int* brow = bayer4[y & 3];
         for (int x = 0; x < width; ++x) {
-            Color c = row[x];
+            const Color ov = ov_row ? ov_row[x] : 0u;
+            Color c = (ov & 0xFF000000u) ? (ov & 0xFFFFFFu) : row[x];
             int d = brow[x & 3];
             int r = std::clamp((int)((c >> 16) & 0xFF) + d, 0, 255);
             int g = std::clamp((int)((c >> 8) & 0xFF) + d, 0, 255);
@@ -984,12 +1171,15 @@ Screen::draw_ansi_half() {
     const bool full = prepare_draw(&need_clear);
     const int rows = height / 2;
     const int tol = ansi_tolerance;
-    auto close_rgb = [&](Color a, Color b) {
+    const size_t pc = (size_t)width * (size_t)height;
+    const bool ov_cur = has_overlay && overlay_buffer.size() == pc;
+    const bool ov_prev = !full && prev_has_overlay && prev_overlay_buffer.size() == pc;
+    auto close_rgb = [&](Color a, Color b, int lim) {
         if (a == b) return true;
-        if (tol == 0) return false;
-        return std::abs((int)((a >> 16) & 0xFF) - (int)((b >> 16) & 0xFF)) <= tol &&
-               std::abs((int)((a >> 8) & 0xFF) - (int)((b >> 8) & 0xFF)) <= tol &&
-               std::abs((int)(a & 0xFF) - (int)(b & 0xFF)) <= tol;
+        if (lim == 0) return false;
+        return std::abs((int)((a >> 16) & 0xFF) - (int)((b >> 16) & 0xFF)) <= lim &&
+               std::abs((int)((a >> 8) & 0xFF) - (int)((b >> 8) & 0xFF)) <= lim &&
+               std::abs((int)(a & 0xFF) - (int)(b & 0xFF)) <= lim;
     };
     output_buf.clear();
     output_buf.reserve((size_t)width * (size_t)rows * 16u + 64u);
@@ -999,22 +1189,37 @@ Screen::draw_ansi_half() {
     bool any = false;
     char seq[64];
     for (int r = 0; r < rows; ++r) {
-        const Color* top = buffer.data() + (size_t)(r * 2) * (size_t)width;
+        const size_t off = (size_t)(r * 2) * (size_t)width;
+        const Color* top = buffer.data() + off;
         const Color* bot = top + (size_t)width;
-        Color* ptop = prev_buffer.data() + (size_t)(r * 2) * (size_t)width;
+        Color* ptop = prev_buffer.data() + off;
         Color* pbot = ptop + (size_t)width;
+        const Color* ovt = ov_cur ? overlay_buffer.data() + off : nullptr;
+        const Color* ovb = ovt ? ovt + (size_t)width : nullptr;
+        Color* povt = (prev_overlay_buffer.size() == pc) ? prev_overlay_buffer.data() + off : nullptr;
+        Color* povb = povt ? povt + (size_t)width : nullptr;
         for (int c = 0; c < width; ++c) {
-            Color ct = top[c], cb = bot[c];
-            if (!full && close_rgb(ct, ptop[c]) && close_rgb(cb, pbot[c])) continue;
-            ptop[c] = ct;
-            pbot[c] = cb;
+            const Color ot = ovt ? ovt[c] : 0u;
+            const Color ob = ovb ? ovb[c] : 0u;
+            const Color pot = (ov_prev && povt) ? povt[c] : 0u;
+            const Color pob = (ov_prev && povb) ? povb[c] : 0u;
+            const Color ct = (ot & 0xFF000000u) ? (ot & 0xFFFFFFu) : top[c];
+            const Color cb = (ob & 0xFF000000u) ? (ob & 0xFFFFFFu) : bot[c];
+            const int cell_tol = ((ot | ob) & 0xFF000000u) ? 0 : tol;
+            const bool ov_changed = (ot != pot || ob != pob);
+            if (!full && !ov_changed && close_rgb(ct, ptop[c], cell_tol) && close_rgb(cb, pbot[c], cell_tol))
+                continue;
+            ptop[c] = top[c];
+            pbot[c] = bot[c];
+            if (povt) povt[c] = ot;
+            if (povb) povb[c] = ob;
             any = true;
             if (cur_r != r || cur_c != c) {
                 int len = std::snprintf(seq, sizeof(seq), "\x1b[%d;%dH", r + 1, c + 1);
                 output_buf.append(seq, (size_t)len);
             }
-            const bool need_fg = (last_fg == ~0u || !close_rgb(ct, last_fg));
-            const bool need_bg = (last_bg == ~0u || !close_rgb(cb, last_bg));
+            const bool need_fg = (last_fg == ~0u || !close_rgb(ct, last_fg, cell_tol));
+            const bool need_bg = (last_bg == ~0u || !close_rgb(cb, last_bg, cell_tol));
             if (need_fg && need_bg) {
                 int len = std::snprintf(seq, sizeof(seq), "\x1b[38;2;%u;%u;%u;48;2;%u;%u;%um",
                                         (ct >> 16) & 0xFF, (ct >> 8) & 0xFF, ct & 0xFF,
@@ -1037,6 +1242,7 @@ Screen::draw_ansi_half() {
             cur_c = c + 1;
         }
     }
+    prev_has_overlay = ov_cur;
     if (!any && !full) output_buf.clear();
     else output_buf.append("\x1b[?2026l");
 }
@@ -1051,12 +1257,15 @@ Screen::draw_ansi_full() {
     bool need_clear = false;
     const bool full = prepare_draw(&need_clear);
     const int tol = ansi_tolerance;
-    auto close_rgb = [&](Color a, Color b) {
+    const size_t pc = (size_t)width * (size_t)height;
+    const bool ov_cur = has_overlay && overlay_buffer.size() == pc;
+    const bool ov_prev = !full && prev_has_overlay && prev_overlay_buffer.size() == pc;
+    auto close_rgb = [&](Color a, Color b, int lim) {
         if (a == b) return true;
-        if (tol == 0) return false;
-        return std::abs((int)((a >> 16) & 0xFF) - (int)((b >> 16) & 0xFF)) <= tol &&
-               std::abs((int)((a >> 8) & 0xFF) - (int)((b >> 8) & 0xFF)) <= tol &&
-               std::abs((int)(a & 0xFF) - (int)(b & 0xFF)) <= tol;
+        if (lim == 0) return false;
+        return std::abs((int)((a >> 16) & 0xFF) - (int)((b >> 16) & 0xFF)) <= lim &&
+               std::abs((int)((a >> 8) & 0xFF) - (int)((b >> 8) & 0xFF)) <= lim &&
+               std::abs((int)(a & 0xFF) - (int)(b & 0xFF)) <= lim;
     };
     output_buf.clear();
     output_buf.reserve((size_t)width * (size_t)height * 12u + 64u);
@@ -1066,18 +1275,25 @@ Screen::draw_ansi_full() {
     bool any = false;
     char seq[48];
     for (int r = 0; r < height; ++r) {
-        const Color* row = buffer.data() + (size_t)r * (size_t)width;
-        Color* prow = prev_buffer.data() + (size_t)r * (size_t)width;
+        const size_t off = (size_t)r * (size_t)width;
+        const Color* row = buffer.data() + off;
+        Color* prow = prev_buffer.data() + off;
+        const Color* ovr = ov_cur ? overlay_buffer.data() + off : nullptr;
+        Color* povr = (prev_overlay_buffer.size() == pc) ? prev_overlay_buffer.data() + off : nullptr;
         for (int c = 0; c < width; ++c) {
-            Color cb = row[c];
-            if (!full && close_rgb(cb, prow[c])) continue;
-            prow[c] = cb;
+            const Color ov = ovr ? ovr[c] : 0u;
+            const Color pov = (ov_prev && povr) ? povr[c] : 0u;
+            Color cb = (ov & 0xFF000000u) ? (ov & 0xFFFFFFu) : row[c];
+            const int cell_tol = (ov & 0xFF000000u) ? 0 : tol;
+            if (!full && ov == pov && close_rgb(cb, prow[c], cell_tol)) continue;
+            prow[c] = row[c];
+            if (povr) povr[c] = ov;
             any = true;
             if (cur_r != r || cur_c != c) {
                 int len = std::snprintf(seq, sizeof(seq), "\x1b[%d;%dH", r + 1, c + 1);
                 output_buf.append(seq, (size_t)len);
             }
-            if (last_bg == ~0u || !close_rgb(cb, last_bg)) {
+            if (last_bg == ~0u || !close_rgb(cb, last_bg, cell_tol)) {
                 int len = std::snprintf(seq, sizeof(seq), "\x1b[48;2;%u;%u;%um",
                                         (cb >> 16) & 0xFF, (cb >> 8) & 0xFF, cb & 0xFF);
                 output_buf.append(seq, (size_t)len);
@@ -1088,6 +1304,7 @@ Screen::draw_ansi_full() {
             cur_c = c + 1;
         }
     }
+    prev_has_overlay = ov_cur;
     if (!any && !full) output_buf.clear();
     else output_buf.append("\x1b[?2026l");
 }
@@ -1111,6 +1328,7 @@ Screen::draw() {
     if (capacity > draw_scratch.size()) draw_scratch.resize(capacity);
     const size_t written = draw_band_raw(0, rows, full, draw_scratch.data());
     prev_encode_level = adaptive_encode_level;
+    prev_has_overlay = has_overlay && overlay_buffer.size() == (size_t)width * (size_t)height;
     output_buf.append(draw_scratch.data(), written);
     output_buf.append("\x1b[?2026l");
 }
@@ -1340,7 +1558,7 @@ Screen::apply_taa() {
 
 template<class RunRows>
 void
-Screen::resolve_taa(const Mat4* current_to_previous, float fx, float fy, Vec2f jitter, Vec2f previous_jitter, RunRows run) {
+Screen::resolve_taa(const Mat4* current_to_previous, float fx, float fy, Vec2f jitter, Vec2f previous_jitter, RunRows run, bool skip_history_blend) {
     if (width <= 0 || height <= 0 || buffer.size() != (size_t)width * (size_t)height)
         return;
     const bool reproject = current_to_previous && fx > 0 && fy > 0 && z_buffer.size() == buffer.size();
@@ -1356,44 +1574,143 @@ Screen::resolve_taa(const Mat4* current_to_previous, float fx, float fy, Vec2f j
     }
     aa_scratch.resize(buffer.size());
     const auto& lin = PBRTables::get().srgb_to_lin;
-    auto blend = [&](int a, int b) -> int {
+    auto blend = [&](int a, int b, float hist_w) -> int {
         if (a == b) return a;
-        return (int)(PBRTables::linear_to_srgb_255((lin[a] + lin[b]) * 0.5f) + 0.5f);
+        const float cur_w = 1.0f - hist_w;
+        return (int)(PBRTables::linear_to_srgb_255(lin[a] * hist_w + lin[b] * cur_w) + 0.5f);
     };
     run([&](int first_row, int last_row) {
         for (int y = first_row; y < last_row; ++y) {
             for (int x = 0; x < width; x++) {
                 size_t i = (size_t)x + (size_t)y * (size_t)width;
-                size_t source = i;
+                const Color cur_px = buffer[i];
+                float hist_w = 0.5f;
+                int hx_r = 0, hx_g = 0, hx_b = 0;
                 if (reproject) {
-                    // Reconstruct the current pixel center in view space, then project it
-                    // into the previous camera. Reject sky, offscreen and disoccluded samples.
-                    aa_scratch[i] = buffer[i];
+                    aa_scratch[i] = cur_px;
                     velocity[i] = {};
-                    if (!(z_buffer[i] > 0)) continue;
-                    const float z = 1.0f / z_buffer[i];
+                    const bool is_fg = (z_buffer[i] > 0.0f);
+                    const float z = is_fg ? (1.0f / z_buffer[i]) : 1.0f;
                     const float vx = (x + 0.5f - width * 0.5f - jitter.u * 0.6f) * z / fx;
                     const float vy = (height * 0.5f + jitter.v * 0.6f - y - 0.5f) * z / fy;
-                    const MotionTriangle* motion = motion_hits.empty() ? nullptr : motion_hits[i];
-                    const Vec4 p = motion ? motion->previous_at(x, y) : *current_to_previous * Vec4(vx, vy, z, 1.0f);
-                    if (!(p.z > 0)) continue;
+                    const MotionTriangle* motion = (is_fg && !motion_hits.empty()) ? motion_hits[i] : nullptr;
+                    // Sky (z == 0) reprojects at infinity using pure camera rotation (w = 0)
+                    const Vec4 p = motion
+                        ? motion->previous_at(x, y)
+                        : (*current_to_previous * Vec4(vx, vy, z, is_fg ? 1.0f : 0.0f));
+                    if (!(p.z > 0.0f)) continue;
                     const float u = width * 0.5f + previous_jitter.u * 0.6f + fx * p.x / p.z;
                     const float v = height * 0.5f + previous_jitter.v * 0.6f - fy * p.y / p.z;
-                    if (!(u >= 0 && u < width && v >= 0 && v < height)) continue;
-                    velocity[i] = {x + 0.5f - u + (previous_jitter.u - jitter.u) * 0.6f,
-                                   y + 0.5f - v + (previous_jitter.v - jitter.v) * 0.6f};
-                    source = (size_t)v * (size_t)width + (size_t)u;
-                    if (!(fabsf(taa_depth[source] * p.z - 1.0f) < 0.02f)) continue;
+                    const float vel_u = x + 0.5f - u + (previous_jitter.u - jitter.u) * 0.6f;
+                    const float vel_v = y + 0.5f - v + (previous_jitter.v - jitter.v) * 0.6f;
+                    const float hx = x + 0.5f - vel_u;
+                    const float hy = y + 0.5f - vel_v;
+                    if (!(hx >= 0.0f && hx < (float)width && hy >= 0.0f && hy < (float)height)) continue;
+                    velocity[i] = {vel_u, vel_v};
+
+                    auto depth_ok = [&](size_t idx) -> bool {
+                        const float td = taa_depth[idx];
+                        if (!is_fg) return td <= 0.0f;
+                        return td > 0.0f && fabsf(td * p.z - 1.0f) < 0.04f;
+                    };
+
+                    // Depth-aware bilinear sampling centered on unjittered (hx, hy)
+                    const float gx = hx - 0.5f, gy = hy - 0.5f;
+                    const int x0 = std::clamp((int)std::floor(gx), 0, width - 1);
+                    const int y0 = std::clamp((int)std::floor(gy), 0, height - 1);
+                    const int x1 = std::min(width - 1, x0 + 1);
+                    const int y1 = std::min(height - 1, y0 + 1);
+                    const float tx = std::clamp(gx - (float)x0, 0.0f, 1.0f);
+                    const float ty = std::clamp(gy - (float)y0, 0.0f, 1.0f);
+                    const size_t taps[4] = {
+                        (size_t)y0 * (size_t)width + (size_t)x0,
+                        (size_t)y0 * (size_t)width + (size_t)x1,
+                        (size_t)y1 * (size_t)width + (size_t)x0,
+                        (size_t)y1 * (size_t)width + (size_t)x1
+                    };
+                    const float wts[4] = {
+                        (1.0f - tx) * (1.0f - ty), tx * (1.0f - ty),
+                        (1.0f - tx) * ty,          tx * ty
+                    };
+                    float wsum = 0.0f, ar = 0.0f, ag = 0.0f, ab = 0.0f;
+                    bool all_same_cur = true;
+                    for (int t = 0; t < 4; ++t) {
+                        if (!depth_ok(taps[t])) { all_same_cur = false; continue; }
+                        const Color hc = taa_history[taps[t]];
+                        if (hc != cur_px) all_same_cur = false;
+                        ar += lin[(hc >> 16) & 255] * wts[t];
+                        ag += lin[(hc >> 8) & 255] * wts[t];
+                        ab += lin[hc & 255] * wts[t];
+                        wsum += wts[t];
+                    }
+                    bool has_hist = false;
+                    if (wsum > 1e-4f) {
+                        if (skip_history_blend || all_same_cur) { aa_scratch[i] = cur_px; continue; }
+                        const float inv_w = 1.0f / wsum;
+                        hx_r = (int)(PBRTables::linear_to_srgb_255(ar * inv_w) + 0.5f);
+                        hx_g = (int)(PBRTables::linear_to_srgb_255(ag * inv_w) + 0.5f);
+                        hx_b = (int)(PBRTables::linear_to_srgb_255(ab * inv_w) + 0.5f);
+                        has_hist = true;
+                    } else if (is_fg) {
+                        // 3x3 dilated foreground depth fallback at silhouette boundaries
+                        const int cx = std::clamp((int)hx, 0, width - 1);
+                        const int cy = std::clamp((int)hy, 0, height - 1);
+                        float best_err = 0.05f;
+                        size_t best_idx = 0;
+                        bool found = false;
+                        for (int dy = -1; dy <= 1; ++dy) {
+                            const int ny = cy + dy;
+                            if (ny < 0 || ny >= height) continue;
+                            for (int dx = -1; dx <= 1; ++dx) {
+                                const int nx = cx + dx;
+                                if (nx < 0 || nx >= width) continue;
+                                const size_t ni = (size_t)ny * (size_t)width + (size_t)nx;
+                                const float td = taa_depth[ni];
+                                if (!(td > 0.0f)) continue;
+                                const float err = fabsf(td * p.z - 1.0f);
+                                if (err < best_err) { best_err = err; best_idx = ni; found = true; }
+                            }
+                        }
+                        if (found) {
+                            const Color hc = taa_history[best_idx];
+                            if (skip_history_blend || hc == cur_px) { aa_scratch[i] = cur_px; continue; }
+                            hx_r = (int)((hc >> 16) & 255);
+                            hx_g = (int)((hc >> 8) & 255);
+                            hx_b = (int)(hc & 255);
+                            has_hist = true;
+                        }
+                    }
+                    if (!has_hist) continue;
+                    const float speed = std::fabs(vel_u) + std::fabs(vel_v);
+                    hist_w = std::clamp(0.875f - speed * 0.12f, 0.50f, 0.875f);
+                } else {
+                    const Color hc = taa_history[i];
+                    if (skip_history_blend || cur_px == hc) { aa_scratch[i] = cur_px; continue; }
+                    hx_r = (int)((hc >> 16) & 255);
+                    hx_g = (int)((hc >> 8) & 255);
+                    hx_b = (int)(hc & 255);
                 }
-                if (buffer[i] == taa_history[source]) { aa_scratch[i] = buffer[i]; continue; }
-                Vec3 cur = unpack_color(buffer[i]), hist = unpack_color(taa_history[source]);
-                int mi[3] = { 255, 255, 255 }, ma[3] = { 0, 0, 0 };
+                Vec3 cur = unpack_color(cur_px);
+                int mi[3] = { (int)cur.x, (int)cur.y, (int)cur.z };
+                int ma[3] = { (int)cur.x, (int)cur.y, (int)cur.z };
+                const float z_cur = reproject ? z_buffer[i] : 0.0f;
+                const bool fg_cur = z_cur > 0.0f;
                 for (int dy = -1; dy <= 1; dy++)
                     for (int dx = -1; dx <= 1; dx++) {
                         int nx = x + dx, ny = y + dy;
                         if (nx < 0 || nx >= width || ny < 0 || ny >= height)
                             continue;
-                        Vec3 n = unpack_color(buffer[(size_t)nx + (size_t)ny * (size_t)width]);
+                        const size_t ni = (size_t)nx + (size_t)ny * (size_t)width;
+                        if (reproject) {
+                            // Never let background/sky or disjoint depths poison the foreground specular AABB
+                            const float zn = z_buffer[ni];
+                            if (fg_cur) {
+                                if (!(zn > 0.0f) || fabsf(zn / z_cur - 1.0f) >= 0.08f) continue;
+                            } else {
+                                if (zn > 0.0f) continue;
+                            }
+                        }
+                        Vec3 n = unpack_color(buffer[ni]);
                         if (n.x < mi[0]) mi[0] = n.x;
                         if (n.x > ma[0]) ma[0] = n.x;
                         if (n.y < mi[1]) mi[1] = n.y;
@@ -1401,11 +1718,16 @@ Screen::resolve_taa(const Mat4* current_to_previous, float fx, float fy, Vec2f j
                         if (n.z < mi[2]) mi[2] = n.z;
                         if (n.z > ma[2]) ma[2] = n.z;
                     }
-                Vec3 cl;
-                cl.x = std::clamp(hist.x, mi[0], ma[0]);
-                cl.y = std::clamp(hist.y, mi[1], ma[1]);
-                cl.z = std::clamp(hist.z, mi[2], ma[2]);
-                aa_scratch[i] = pack_color(Vec3(blend(cl.x, cur.x), blend(cl.y, cur.y), blend(cl.z, cur.z)));
+                const int cr = std::clamp(hx_r, mi[0], ma[0]);
+                const int cg = std::clamp(hx_g, mi[1], ma[1]);
+                const int cb = std::clamp(hx_b, mi[2], ma[2]);
+                if (reproject) {
+                    const int max_d = std::max({ std::abs(cr - (int)cur.x), std::abs(cg - (int)cur.y), std::abs(cb - (int)cur.z) });
+                    hist_w = std::max(0.45f, hist_w / (1.0f + (float)max_d * 0.015f));
+                }
+                aa_scratch[i] = pack_color(Vec3(blend(cr, (int)cur.x, hist_w),
+                                                blend(cg, (int)cur.y, hist_w),
+                                                blend(cb, (int)cur.z, hist_w)));
             }
         }
     });
@@ -1413,7 +1735,7 @@ Screen::resolve_taa(const Mat4* current_to_previous, float fx, float fy, Vec2f j
     taa_history = buffer;
     if (reproject) taa_depth = z_buffer;
     else taa_depth.clear();
-    taa_frame_count = taa_frame_count == INT32_MAX ? 16 : taa_frame_count + 1;
+    taa_frame_count = skip_history_blend ? 1 : (taa_frame_count == INT32_MAX ? 16 : taa_frame_count + 1);
 }
 
 Vec2f

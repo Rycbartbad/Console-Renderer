@@ -71,8 +71,21 @@ Renderer::update() {
                 desired = 1;
             }
             screen.adaptive_encode_level = desired;
+            // Scale transient spatial/temporal tolerance when terminal I/O saturates at high cell counts.
+            const double recent_io_ms = (output == Output::Console && async_io_enabled)
+                ? io_last_write_ms.load(std::memory_order_relaxed) : 0.0;
+            const size_t cell_cnt = (size_t)(screen.width / 2) * (size_t)(screen.height / 2);
+            int tol_boost = 0;
+            if (recent_io_ms > 70.0) tol_boost += 4;
+            else if (recent_io_ms > 35.0) tol_boost += 2;
+            if (desired >= 1) tol_boost += (desired >= 2 ? 4 : 3);
+            else if (cell_cnt >= 20000 && recent_io_ms > 25.0) tol_boost += 2;
+            screen.adaptive_tol_boost = tol_boost;
+            screen.color_diff_threshold = std::max(base_color_threshold, std::min(tol_boost, 5));
         } else {
             screen.adaptive_encode_level = 0;
+            screen.adaptive_tol_boost = 0;
+            screen.color_diff_threshold = base_color_threshold;
         }
     }
     render_frame();
@@ -890,7 +903,12 @@ Renderer::render_frame() {
                      old.intensity != now.intensity || !(old.color == now.color);
             prev_lights[i] = now;
         }
-        if (lens_changed || relit) screen.reset_taa();
+        if (lens_changed) screen.reset_taa();
+        taa_relit = relit;
+        if (!camera_changed && !geometry_changed && !lens_changed && !relit && screen.get_taa_frame_count() > 0)
+            ++taa_static_frames;
+        else
+            taa_static_frames = 0;
         prev_meshes.resize(meshes.size());
         moving_positions.assign(meshes.size(), nullptr);
         // Project only moved objects into the previous view. Static geometry
@@ -909,9 +927,10 @@ Renderer::render_frame() {
         }
         if (track_motion) screen.motion_hits.assign(pc, nullptr);
         else screen.motion_hits.clear();
-        taa_jitter = Screen::halton_jitter(screen.get_taa_frame_count() % 16 + 1);
+        taa_jitter = (taa_static_frames >= 16) ? Vec2f{} : Screen::halton_jitter(screen.get_taa_frame_count() % 16 + 1);
         camera.set_jitter(taa_jitter.u, taa_jitter.v);
     } else {
+        taa_static_frames = 0;
         camera.set_jitter(0, 0);
     }
 
@@ -1159,10 +1178,248 @@ Renderer::prepare_frame(const Mat4& vm) {
     }
 }
 
+static inline Color
+pack_rgb8(int r, int g, int b) {
+    return ((Color)std::clamp(r, 0, 255) << 16) |
+           ((Color)std::clamp(g, 0, 255) << 8) |
+           (Color)std::clamp(b, 0, 255);
+}
+
+static inline Color
+xray_heatmap(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    // Scientific 5-stop Turbo-inspired ramp: deep navy -> cyan -> emerald -> amber -> white-hot
+    static constexpr float kStops[5][3] = {
+        {  20.0f,  28.0f,  95.0f },
+        {  32.0f, 185.0f, 225.0f },
+        {  85.0f, 235.0f, 130.0f },
+        { 250.0f, 190.0f,  45.0f },
+        { 255.0f, 250.0f, 240.0f },
+    };
+    const float scaled = t * 4.0f;
+    const int idx = std::min(3, (int)scaled);
+    const float frac = scaled - (float)idx;
+    return pack_rgb8(
+        (int)(kStops[idx][0] + (kStops[idx + 1][0] - kStops[idx][0]) * frac),
+        (int)(kStops[idx][1] + (kStops[idx + 1][1] - kStops[idx][1]) * frac),
+        (int)(kStops[idx][2] + (kStops[idx + 1][2] - kStops[idx][2]) * frac));
+}
+
+void
+Renderer::apply_debug_view() {
+    const int w = screen.width, h = screen.height;
+    if (w <= 0 || h <= 0 || screen.buffer.size() != (size_t)w * (size_t)h)
+        return;
+
+    switch (debug_view_mode) {
+        case DebugView::Depth: {
+            if (screen.z_buffer.size() != (size_t)w * (size_t)h) return;
+            const float n = std::max(0.05f, camera.n);
+            parallel_rows(h, [&](int a, int b) {
+                for (int y = a; y < b; ++y) {
+                    const float* zr = screen.z_buffer.data() + (size_t)y * (size_t)w;
+                    Color* dst = screen.buffer.data() + (size_t)y * (size_t)w;
+                    for (int x = 0; x < w; ++x) {
+                        const float iz = zr[x];
+                        if (!(iz > 0.0f)) { dst[x] = 0x0A0E16u; continue; }
+                        const float norm = std::pow(std::clamp(iz * n * 1.4f, 0.0f, 1.0f), 0.42f);
+                        dst[x] = xray_heatmap(norm);
+                    }
+                }
+            });
+            break;
+        }
+        case DebugView::SSAO: {
+            const int sc = std::max(1, frame_scale);
+            const int ao_w = std::max(1, frame_eff_w ? frame_eff_w : w * sc);
+            const int ao_h = std::max(1, frame_eff_h ? frame_eff_h : h * sc);
+            const bool valid_ao = ssao_enabled && ao_visibility.size() == (size_t)ao_w * (size_t)ao_h;
+            const bool valid_z = screen.z_buffer.size() == (size_t)w * (size_t)h;
+            parallel_rows(h, [&](int a, int b) {
+                for (int y = a; y < b; ++y) {
+                    Color* dst = screen.buffer.data() + (size_t)y * (size_t)w;
+                    const float* zr = valid_z ? screen.z_buffer.data() + (size_t)y * (size_t)w : nullptr;
+                    const int ay = std::clamp(y * sc, 0, ao_h - 1);
+                    const float* ar = valid_ao ? ao_visibility.data() + (size_t)ay * (size_t)ao_w : nullptr;
+                    for (int x = 0; x < w; ++x) {
+                        if (zr && !(zr[x] > 0.0f)) { dst[x] = 0x101824u; continue; }
+                        const float v = ar ? std::clamp(ar[std::min(ao_w - 1, x * sc)], 0.0f, 1.0f) : 1.0f;
+                        // Boost contact contrast cleanly for terminal legibility
+                        const float c = std::pow(v, 1.35f);
+                        dst[x] = pack_rgb8((int)(c * 240.0f), (int)(c * 246.0f), (int)(c * 252.0f));
+                    }
+                }
+            });
+            break;
+        }
+        case DebugView::Motion: {
+            const bool has_vel = (screen.velocity.size() == (size_t)w * (size_t)h);
+            const bool has_z = (screen.z_buffer.size() == (size_t)w * (size_t)h);
+            const size_t n = (size_t)w * (size_t)h;
+            float alpha = 1.0f;
+            if (has_vel) {
+                const auto now = std::chrono::steady_clock::now();
+                const bool reset_vis = (motion_vis_buf.size() != n ||
+                                        motion_vis_time == std::chrono::steady_clock::time_point{} ||
+                                        std::chrono::duration<float>(now - motion_vis_time).count() > 0.25f);
+                if (reset_vis) {
+                    motion_vis_buf.resize(n);
+                } else {
+                    const float dt = std::clamp(std::chrono::duration<float>(now - motion_vis_time).count(), 0.001f, 0.25f);
+                    alpha = 1.0f - std::exp(-dt / 0.11f);
+                }
+                motion_vis_time = now;
+            } else {
+                motion_vis_buf.clear();
+            }
+            parallel_rows(h, [&](int a, int b) {
+                for (int y = a; y < b; ++y) {
+                    Color* dst = screen.buffer.data() + (size_t)y * (size_t)w;
+                    const Vec2f* vr = has_vel ? screen.velocity.data() + (size_t)y * (size_t)w : nullptr;
+                    Vec2f* mv = has_vel ? motion_vis_buf.data() + (size_t)y * (size_t)w : nullptr;
+                    const float* zr = has_z ? screen.z_buffer.data() + (size_t)y * (size_t)w : nullptr;
+                    for (int x = 0; x < w; ++x) {
+                        if (!vr) {
+                            dst[x] = (((x >> 2) ^ (y >> 2)) & 1) ? 0x262D3Du : 0x161B26u;
+                            continue;
+                        }
+                        const Vec2f cur = vr[x];
+                        const Vec2f sm = (alpha >= 0.999f)
+                            ? cur
+                            : Vec2f{ mv[x].u + (cur.u - mv[x].u) * alpha, mv[x].v + (cur.v - mv[x].v) * alpha };
+                        mv[x] = sm;
+                        const bool has_surf = (zr && zr[x] > 0.0f);
+                        if (!has_surf) {
+                            // Keep sky calm in Motion X-Ray even though TAA still tracks sky rotation
+                            dst[x] = 0x0C1018u;
+                            continue;
+                        }
+                        const float br = 34.0f, bg = 42.0f, bb = 58.0f;
+                        const float mag = std::hypotf(sm.u, sm.v);
+                        // Continuous deadzone [0.15, 1.95] px/frame eliminates mouse-jitter strobing
+                        const float t = std::clamp((mag - 0.15f) / 1.80f, 0.0f, 1.0f);
+                        const float mix = t * t * (3.0f - 2.0f * t);
+                        if (mix <= 0.0f) {
+                            dst[x] = pack_rgb8((int)br, (int)bg, (int)bb);
+                            continue;
+                        }
+                        const float ang = std::atan2(sm.v, sm.u);
+                        const float rf = (0.5f + 0.5f * std::cos(ang)) * 255.0f;
+                        const float gf = (0.5f + 0.5f * std::cos(ang - 2.094395f)) * 255.0f;
+                        const float bf = (0.5f + 0.5f * std::cos(ang + 2.094395f)) * 255.0f;
+                        dst[x] = pack_rgb8(
+                            (int)(br + (rf - br) * mix),
+                            (int)(bg + (gf - bg) * mix),
+                            (int)(bb + (bf - bb) * mix));
+                    }
+                }
+            });
+            break;
+        }
+        case DebugView::Edges: {
+            if (screen.z_buffer.size() != (size_t)w * (size_t)h) return;
+            const bool tall_px = (screen.protocol == TerminalProtocol::Ansi || screen.protocol == TerminalProtocol::AnsiFull);
+            parallel_rows(h, [&](int a, int b) {
+                for (int y = a; y < b; ++y) {
+                    const int yp = std::min(h - 1, y + 1);
+                    const float* z0 = screen.z_buffer.data() + (size_t)y * (size_t)w;
+                    const float* zp = screen.z_buffer.data() + (size_t)yp * (size_t)w;
+                    Color* dst = screen.buffer.data() + (size_t)y * (size_t)w;
+                    for (int x = 0; x < w; ++x) {
+                        const int xm = std::max(0, x - 1), xp = std::min(w - 1, x + 1);
+                        const float c = z0[x];
+                        // Match physical edge thickness (~2u under 1:2 ANSI subpixels, ~1u otherwise)
+                        const float gx = tall_px
+                            ? std::max(std::fabs(z0[xp] - z0[xm]), std::fabs(c - z0[xp]))
+                            : std::fabs(c - z0[xp]);
+                        const float gy = std::fabs(c - zp[x]);
+                        const float denom = tall_px
+                            ? std::max({ c, z0[xp], z0[xm], zp[x], 1e-4f })
+                            : std::max({ c, z0[xp], zp[x], 1e-4f });
+                        const float edge = std::clamp(((gx + gy) / denom) * 4.5f, 0.0f, 1.0f);
+                        const float bg = (c > 0.0f) ? 26.0f : 12.0f;
+                        dst[x] = pack_rgb8((int)(bg + edge * 20.0f), (int)(bg + edge * 228.0f), (int)(bg + 12.0f + edge * 218.0f));
+                    }
+                }
+            });
+            break;
+        }
+        case DebugView::ShadowMap: {
+            const ShadowMap& sm = get_shadow_map(0);
+            const int s = sm.size;
+            if (!sm.enabled || s <= 0 || sm.depth.empty()) {
+                std::fill(screen.buffer.begin(), screen.buffer.end(), 0x161A22u);
+                break;
+            }
+            // Render unfolded 4x3 cubemap cross (+Y / -X +Z +X -Z / -Y) with aspect-matched faces and borders
+            const bool tall_px = (screen.protocol == TerminalProtocol::Ansi || screen.protocol == TerminalProtocol::AnsiFull);
+            const int cell_y = std::max(4, std::min(tall_px ? (w / 8) : (w / 4), h / 3));
+            const int cell_x = tall_px ? (cell_y * 2) : cell_y;
+            const int bx_px = tall_px ? 2 : 1;
+            const int by_px = 1;
+            const int ox = (w - cell_x * 4) / 2;
+            const int oy = (h - cell_y * 3) / 2;
+            const size_t face_stride = (size_t)s * (size_t)s;
+            static constexpr int kFaceMap[3][4] = {
+                { -1,  2, -1, -1 }, // +Y
+                {  1,  4,  0,  5 }, // -X, +Z, +X, -Z
+                { -1,  3, -1, -1 }, // -Y
+            };
+            parallel_rows(h, [&](int a, int b) {
+                for (int y = a; y < b; ++y) {
+                    Color* dst = screen.buffer.data() + (size_t)y * (size_t)w;
+                    const int gy = (y >= oy) ? ((y - oy) / cell_y) : -1;
+                    const int ly = (gy >= 0 && gy < 3) ? (y - oy - gy * cell_y) : -1;
+                    for (int x = 0; x < w; ++x) {
+                        const int gx = (x >= ox) ? ((x - ox) / cell_x) : -1;
+                        const int lx = (gx >= 0 && gx < 4) ? (x - ox - gx * cell_x) : -1;
+                        const int face = (gx >= 0 && gx < 4 && gy >= 0 && gy < 3) ? kFaceMap[gy][gx] : -1;
+                        if (face < 0 || (!sm.cube && face != 0) || (size_t)(face + 1) * face_stride > sm.depth.size()) {
+                            dst[x] = 0x10141Cu;
+                            continue;
+                        }
+                        if (lx < bx_px || ly < by_px || lx >= cell_x - bx_px || ly >= cell_y - by_px) {
+                            dst[x] = 0x485870u; // Equal-thickness face frame border
+                            continue;
+                        }
+                        const int sx = std::clamp((lx * s) / cell_x, 0, s - 1);
+                        const int sy = std::clamp((ly * s) / cell_y, 0, s - 1);
+                        const float iz = sm.depth[(size_t)face * face_stride + (size_t)sy * (size_t)s + (size_t)sx];
+                        if (!(iz > 0.0f)) { dst[x] = 0x161E2Au; continue; }
+                        const float norm = std::pow(std::clamp(iz * 4.0f, 0.0f, 1.0f), 0.45f);
+                        dst[x] = xray_heatmap(norm);
+                    }
+                }
+            });
+            break;
+        }
+        case DebugView::Shaded:
+        default:
+            break;
+    }
+}
+
 void
 Renderer::composite_layers() {
-    if ((!screen.show_fps && hud_text.empty()) || screen.width <= 0 || screen.height <= 0 || screen.buffer.empty())
+    screen.clear_overlay();
+    if ((!screen.show_fps && hud_text.empty() && overlay_layers.empty()) ||
+        screen.width <= 0 || screen.height <= 0 || screen.buffer.empty())
         return;
+
+    if (!overlay_layers.empty()) {
+        std::vector<const Layer2D*> sorted;
+        sorted.reserve(overlay_layers.size());
+        for (const Layer2D* l : overlay_layers)
+            if (l && l->visible()) sorted.push_back(l);
+        std::stable_sort(sorted.begin(), sorted.end(),
+                         [](const Layer2D* a, const Layer2D* b) { return a->z() < b->z(); });
+        for (const Layer2D* l : sorted)
+            l->composite_overlay(screen);
+    }
+
+    if (!screen.show_fps && hud_text.empty())
+        return;
+
     const bool tall_px = (screen.protocol == TerminalProtocol::Ansi || screen.protocol == TerminalProtocol::AnsiFull);
     const int scale_y = std::max(1, (int)std::lround((float)screen.height * 0.025f / 5.0f));
     const int scale_x = tall_px ? (scale_y * 2) : scale_y;
@@ -1190,10 +1447,10 @@ Renderer::composite_layers() {
                         for (int dy = 0; dy < scale_y; ++dy) {
                             const int py = py0 + dy;
                             if ((unsigned)py >= (unsigned)screen.height) continue;
-                            Color* row = screen.buffer.data() + (size_t)py * (size_t)screen.width;
                             for (int dx = 0; dx < scale_x; ++dx) {
                                 const int px = px0 + dx;
-                                if ((unsigned)px < (unsigned)screen.width) row[px] = col_px;
+                                if ((unsigned)px < (unsigned)screen.width)
+                                    screen.set_overlay_pixel(px, py, col_px);
                             }
                         }
                     }
@@ -1242,9 +1499,22 @@ Renderer::composite_frame() {
             }
             break;
         case AA::TAA: {
+            if (taa_static_frames >= 16 &&
+                screen.taa_width == screen.width &&
+                screen.taa_history.size() == screen.buffer.size()) {
+                // Once all 16 Halton samples have converged on a truly static scene, hold the
+                // settled TAA buffer verbatim so edges never shimmer and idle ANSI frames cost 0 bytes.
+                screen.buffer = screen.taa_history;
+                screen.velocity.assign(screen.buffer.size(), Vec2f{});
+                screen.motion_hits.clear();
+                taa_prev_view = frame_vm;
+                taa_prev_jitter = taa_jitter;
+                break;
+            }
             const Mat4 to_previous = taa_prev_view * build_inv_view_matrix();
             screen.resolve_taa(&to_previous, screen.width * camera.n / camera.width, screen.height * camera.n,
-                               taa_jitter, taa_prev_jitter, [&](auto rows) { parallel_rows(screen.height, rows); });
+                               taa_jitter, taa_prev_jitter, [&](auto rows) { parallel_rows(screen.height, rows); }, taa_relit);
+            taa_relit = false;
             for (size_t i = 0; i < meshes.size(); ++i) {
                 auto& old = prev_meshes[i];
                 if (old.hash != meshes.geometry_hash(i) || old.positions.size() != meshes[i].vertices.size()) {
@@ -1260,11 +1530,19 @@ Renderer::composite_frame() {
         default:
             break;
     }
+    if (debug_view_mode != DebugView::Shaded)
+        apply_debug_view();
     composite_layers();
+    if (output == Output::Offscreen) {
+        screen.flatten_overlay_to_buffer();
+        auto tc1 = prof_now();
+        last_profile.fxaa_ms = prof_ms(tc0, tc1);
+        last_profile.presentation_skipped = false;
+        return;
+    }
     auto tc1 = prof_now();
     last_profile.fxaa_ms = prof_ms(tc0, tc1);
     last_profile.presentation_skipped = false;
-    if (output == Output::Offscreen) return;
     if (skip_busy_frames && async_io_enabled) {
         // Single producer: after observing an empty slot only this thread can fill it.
         // Do not encode a skipped frame: draw_band_raw advances the delta baseline.
@@ -1272,7 +1550,8 @@ Renderer::composite_frame() {
         if (io_running && io_has_pending) {
             screen.output_buf.clear();
             last_profile.ansi_bytes = 0;
-            last_profile.draw_band_ms = last_profile.io_ms = 0;
+            last_profile.draw_band_ms = 0;
+            last_profile.io_ms = io_last_write_ms.load(std::memory_order_relaxed);
             last_profile.presentation_skipped = true;
             return;
         }
@@ -1321,9 +1600,17 @@ Renderer::composite_frame() {
     int first = 0, last = draw_rows;
     if (match && cells && cells <= 100000) {
         const size_t pitch = (size_t)screen.width * 2;
+        const bool ov_cur = screen.has_overlay && screen.overlay_buffer.size() == screen.buffer.size();
+        const bool ov_prev = screen.prev_has_overlay && screen.prev_overlay_buffer.size() == screen.buffer.size();
         auto same_row = [&](int y) {
             const size_t i = (size_t)y * pitch;
-            return std::memcmp(screen.buffer.data()+i, screen.prev_buffer.data()+i, pitch*sizeof(Color)) == 0;
+            if (std::memcmp(screen.buffer.data()+i, screen.prev_buffer.data()+i, pitch*sizeof(Color)) != 0)
+                return false;
+            const bool rn = ov_cur && (size_t)y < screen.overlay_row_active.size() && screen.overlay_row_active[(size_t)y] != 0;
+            const bool rp = ov_prev && (size_t)y < screen.prev_overlay_row_active.size() && screen.prev_overlay_row_active[(size_t)y] != 0;
+            if (rn != rp) return false;
+            if (!rn) return true;
+            return std::memcmp(screen.overlay_buffer.data()+i, screen.prev_overlay_buffer.data()+i, pitch*sizeof(Color)) == 0;
         };
         while (first < last && same_row(first)) ++first;
         while (last > first && same_row(last-1)) --last;
@@ -1344,6 +1631,7 @@ Renderer::composite_frame() {
         draw_chunk_idx.store(0, std::memory_order_relaxed);
         dispatch_phase(WorkerPhase::DRAW_BANDS, [&] { run_draw_slice(num_threads); });
         screen.prev_encode_level = screen.adaptive_encode_level;
+        screen.prev_has_overlay = screen.has_overlay && screen.overlay_buffer.size() == screen.buffer.size();
         size_t total_len = 32 + scroll_prefix.size();
         for (int i = 0; i < draw_num_chunks; ++i)
             total_len += draw_band_bufs[(size_t)i].len;
@@ -1376,7 +1664,10 @@ Renderer::composite_frame() {
     auto tc2 = prof_now();
     last_profile.draw_band_ms = prof_ms(tc1, tc2);
     last_profile.ansi_bytes = screen.output_buf.size();
-    if (screen.output_buf.empty()) return;
+    if (screen.output_buf.empty()) {
+        last_profile.io_ms = 0.0;
+        return;
+    }
     bool handed_to_io = false;
     if (async_io_enabled) {
         std::unique_lock<std::mutex> lock(io_mtx);
@@ -1397,7 +1688,11 @@ Renderer::composite_frame() {
         screen.show();
     }
     auto tc3 = prof_now();
-    last_profile.io_ms = prof_ms(tc2, tc3);
+    const double submit_io_ms = prof_ms(tc2, tc3);
+    // Async presentation hands off the ANSI buffer to io_loop(); surface the latest measured write duration too.
+    last_profile.io_ms = handed_to_io
+        ? std::max(submit_io_ms, io_last_write_ms.load(std::memory_order_relaxed))
+        : submit_io_ms;
 }
 
 void
@@ -1840,6 +2135,8 @@ Renderer::launch() {
     {
         std::lock_guard<std::mutex> ilock(io_mtx);
         if (output == Output::Console && !io_running) {
+            io_last_write_ms.store(0.0, std::memory_order_relaxed);
+            io_had_recent_write.store(false, std::memory_order_relaxed);
             io_running = true;
             io_has_pending = false;
             io_writing = false;
