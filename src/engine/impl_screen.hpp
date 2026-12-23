@@ -156,6 +156,33 @@ write_uint_raw(char*& dst, int v) {
 }
 
 static inline void
+write_ansi_position(char*& dst, int row, int col, int cursor) {
+    if (cursor == col) return;
+    *dst++ = '\x1b'; *dst++ = '[';
+    if (cursor < 0) {
+        write_uint_raw(dst, row + 1);
+        if (col) { *dst++ = ';'; write_uint_raw(dst, col + 1); }
+        *dst++ = 'H';
+    } else {
+        if (col - cursor != 1) write_uint_raw(dst, col - cursor);
+        *dst++ = 'C';
+    }
+}
+
+static inline void
+write_rgb_raw(char*& dst, Color c, bool more = false) {
+    const auto& lut = U8AnsiLut::get();
+    const unsigned r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+    std::memcpy(dst, &lut.semi_word[r], 4); dst += lut.semi_len[r];
+    std::memcpy(dst, &lut.semi_word[g], 4); dst += lut.semi_len[g];
+    if (more) {
+        std::memcpy(dst, &lut.semi_word[b], 4); dst += lut.semi_len[b];
+    } else {
+        std::memcpy(dst, &lut.end_word[b], 4); dst += lut.end_len[b];
+    }
+}
+
+static inline void
 write_spans_raw(char*& dst, int cnt) {
     if (cnt <= 0)
         return;
@@ -170,6 +197,96 @@ load_u64_unaligned(const void* p) {
     return v;
 }
 
+static constexpr char kQuadGlyphs[16][4] = {
+    "   ",          // 0000
+    "\xE2\x96\x98", // 0001 ▘ TL
+    "\xE2\x96\x9D", // 0010 ▝ TR
+    "\xE2\x96\x80", // 0011 ▀ TL+TR
+    "\xE2\x96\x96", // 0100 ▖ BL
+    "\xE2\x96\x8C", // 0101 ▌ TL+BL
+    "\xE2\x96\x9E", // 0110 ▞ TR+BL
+    "\xE2\x96\x9B", // 0111 ▛ TL+TR+BL
+    "\xE2\x96\x97", // 1000 ▗ BR
+    "\xE2\x96\x9A", // 1001 ▚ TL+BR
+    "\xE2\x96\x90", // 1010 ▐ TR+BR
+    "\xE2\x96\x9C", // 1011 ▜ TL+TR+BR
+    "\xE2\x96\x84", // 1100 ▄ BL+BR
+    "\xE2\x96\x99", // 1101 ▙ TL+BL+BR
+    "\xE2\x96\x9F", // 1110 ▟ TR+BL+BR
+    "\xE2\x96\x88"  // 1111 █
+};
+
+static inline Color pack_avg(int sr, int sg, int sb, int cnt) {
+    if (cnt == 1)
+        return ((Color)sr << 16) | ((Color)sg << 8) | (Color)sb;
+    if (cnt == 2)
+        return ((Color)(sr >> 1) << 16) | ((Color)(sg >> 1) << 8) | (Color)(sb >> 1);
+    // Exact integer division by 3 for 0..765: (sum * 21846) >> 16
+    return ((Color)((sr * 21846) >> 16) << 16) |
+           ((Color)((sg * 21846) >> 16) << 8) |
+           (Color)((sb * 21846) >> 16);
+}
+
+Screen::EncodedCell Screen::exact_quad(Color c0, Color c1, Color c2, Color c3) {
+    const Color cs[4] = { c0, c1, c2, c3 };
+    Color fg = c0, bg = c0;
+    bool has_second = false;
+    bool two_colors = true;
+    int mask = 1;
+    for (int k = 1; k < 4; ++k) {
+        if (cs[k] == fg) {
+            mask |= (1 << k);
+        } else if (!has_second) {
+            bg = cs[k];
+            has_second = true;
+        } else if (cs[k] != bg) {
+            two_colors = false;
+            break;
+        }
+    }
+    if (!two_colors) {
+        const int r[4] = { (int)((c0 >> 16) & 0xFF), (int)((c1 >> 16) & 0xFF), (int)((c2 >> 16) & 0xFF), (int)((c3 >> 16) & 0xFF) };
+        const int g[4] = { (int)((c0 >> 8) & 0xFF), (int)((c1 >> 8) & 0xFF), (int)((c2 >> 8) & 0xFF), (int)((c3 >> 8) & 0xFF) };
+        const int b[4] = { (int)(c0 & 0xFF), (int)(c1 & 0xFF), (int)(c2 & 0xFF), (int)(c3 & 0xFF) };
+        auto d2 = [&](int i, int j) -> int {
+            const int dr = r[i] - r[j], dg = g[i] - g[j], db = b[i] - b[j];
+            return dr * dr + dg * dg + db * db;
+        };
+        int dist[4][4];
+        dist[0][0] = dist[1][1] = dist[2][2] = dist[3][3] = 0;
+        dist[0][1] = dist[1][0] = d2(0, 1);
+        dist[0][2] = dist[2][0] = d2(0, 2);
+        dist[0][3] = dist[3][0] = d2(0, 3);
+        dist[1][2] = dist[2][1] = d2(1, 2);
+        dist[1][3] = dist[3][1] = d2(1, 3);
+        dist[2][3] = dist[3][2] = d2(2, 3);
+
+        int best_d = dist[0][1], ia = 0, ib = 1;
+        if (dist[0][2] > best_d) { best_d = dist[0][2]; ia = 0; ib = 2; }
+        if (dist[0][3] > best_d) { best_d = dist[0][3]; ia = 0; ib = 3; }
+        if (dist[1][2] > best_d) { best_d = dist[1][2]; ia = 1; ib = 2; }
+        if (dist[1][3] > best_d) { best_d = dist[1][3]; ia = 1; ib = 3; }
+        if (dist[2][3] > best_d) { best_d = dist[2][3]; ia = 2; ib = 3; }
+
+        int fr = r[ia], fg_c = g[ia], fb = b[ia], fc = 1;
+        int br = r[ib], bg_c = g[ib], bb = b[ib], bc = 1;
+        mask = (1 << ia);
+        for (int k = 0; k < 4; ++k) {
+            if (k == ia || k == ib) continue;
+            if (dist[k][ia] <= dist[k][ib]) {
+                mask |= (1 << k);
+                fr += r[k]; fg_c += g[k]; fb += b[k]; ++fc;
+            } else {
+                br += r[k]; bg_c += g[k]; bb += b[k]; ++bc;
+            }
+        }
+        fg = pack_avg(fr, fg_c, fb, fc);
+        bg = pack_avg(br, bg_c, bb, bc);
+    }
+    if (fg == bg || mask == 0 || mask == 15) return {0, mask ? fg : bg, 0};
+    return {fg, bg, (uint8_t)mask};
+}
+
 size_t
 Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
     const int w = width;
@@ -181,46 +298,13 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
     full = full || prev_buffer.size() != buffer.size();
 
     char* dst = base_ptr;
-    const auto& lut = U8AnsiLut::get();
-
-    static constexpr char kQuadGlyphs[16][4] = {
-        "   ",          // 0000
-        "\xE2\x96\x98", // 0001 ▘ TL
-        "\xE2\x96\x9D", // 0010 ▝ TR
-        "\xE2\x96\x80", // 0011 ▀ TL+TR
-        "\xE2\x96\x96", // 0100 ▖ BL
-        "\xE2\x96\x8C", // 0101 ▌ TL+BL
-        "\xE2\x96\x9E", // 0110 ▞ TR+BL
-        "\xE2\x96\x9B", // 0111 ▛ TL+TR+BL
-        "\xE2\x96\x97", // 1000 ▗ BR
-        "\xE2\x96\x9A", // 1001 ▚ TL+BR
-        "\xE2\x96\x90", // 1010 ▐ TR+BR
-        "\xE2\x96\x9C", // 1011 ▜ TL+TR+BR
-        "\xE2\x96\x84", // 1100 ▄ BL+BR
-        "\xE2\x96\x99", // 1101 ▙ TL+BL+BR
-        "\xE2\x96\x9F", // 1110 ▟ TR+BL+BR
-        "\xE2\x96\x88"  // 1111 █
-    };
-
-    auto write_rgb_m = [&](Color c) {
-        const uint32_t r = (c >> 16) & 0xFFu, g = (c >> 8) & 0xFFu, b = c & 0xFFu;
-        std::memcpy(dst, &lut.semi_word[r], 4); dst += lut.semi_len[r];
-        std::memcpy(dst, &lut.semi_word[g], 4); dst += lut.semi_len[g];
-        std::memcpy(dst, &lut.end_word[b], 4);  dst += lut.end_len[b];
-    };
-    auto write_rgb_semi = [&](Color c) {
-        const uint32_t r = (c >> 16) & 0xFFu, g = (c >> 8) & 0xFFu, b = c & 0xFFu;
-        std::memcpy(dst, &lut.semi_word[r], 4); dst += lut.semi_len[r];
-        std::memcpy(dst, &lut.semi_word[g], 4); dst += lut.semi_len[g];
-        std::memcpy(dst, &lut.semi_word[b], 4); dst += lut.semi_len[b];
-    };
 
     Color last_fg = 0xFFFFFFFFu, last_bg = 0xFFFFFFFFu;
     auto emit_bg = [&](Color c) {
         if (c != last_bg) {
             std::memcpy(dst, "\x1b[48;2; ", 8);
             dst += 7;
-            write_rgb_m(c);
+            write_rgb_raw(dst, c);
             last_bg = c;
         }
     };
@@ -230,16 +314,16 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
         if (ch_fg && ch_bg) {
             std::memcpy(dst, "\x1b[38;2; ", 8);
             dst += 7;
-            write_rgb_semi(fg);
+            write_rgb_raw(dst, fg, true);
             std::memcpy(dst, "48;2;   ", 8);
             dst += 5;
-            write_rgb_m(bg);
+            write_rgb_raw(dst, bg);
             last_fg = fg;
             last_bg = bg;
         } else if (ch_fg) {
             std::memcpy(dst, "\x1b[38;2; ", 8);
             dst += 7;
-            write_rgb_m(fg);
+            write_rgb_raw(dst, fg);
             last_fg = fg;
         } else if (ch_bg) {
             emit_bg(bg);
@@ -252,33 +336,6 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
         return std::abs(int(a >> 16) - int(b >> 16)) <= limit &&
                std::abs(int((a >> 8) & 255) - int((b >> 8) & 255)) <= limit &&
                std::abs(int(a & 255) - int(b & 255)) <= limit;
-    };
-    auto emit_solid_raw = [&](Color c, int run, Color& emitted_fg, Color& emitted_bg, uint8_t& emitted_mask) {
-        if (last_bg == c || (tolerance && near_color(c, last_bg, tolerance))) {
-            write_spans_raw(dst, run);
-            emitted_fg = 0u; emitted_bg = last_bg; emitted_mask = 0;
-        } else if (run <= 4 && (last_fg == c || (tolerance && near_color(c, last_fg, tolerance)))) {
-            // A short run of full blocks costs less than an SGR background change.
-            for (int i = 0; i < run; ++i) {
-                std::memcpy(dst, kQuadGlyphs[15], 4);
-                dst += 3;
-            }
-            emitted_fg = last_fg; emitted_bg = 0u; emitted_mask = 15;
-        } else {
-            emit_bg(c);
-            write_spans_raw(dst, run);
-            emitted_fg = 0u; emitted_bg = c; emitted_mask = 0;
-        }
-    };
-    auto pack_avg = [](int sr, int sg, int sb, int cnt) -> Color {
-        if (cnt == 1)
-            return ((Color)sr << 16) | ((Color)sg << 8) | (Color)sb;
-        if (cnt == 2)
-            return ((Color)(sr >> 1) << 16) | ((Color)(sg >> 1) << 8) | (Color)(sb >> 1);
-        // Exact integer division by 3 for 0..765: (sum * 21846) >> 16
-        return ((Color)((sr * 21846) >> 16) << 16) |
-               ((Color)((sg * 21846) >> 16) << 8) |
-               (Color)((sb * 21846) >> 16);
     };
     const bool use_cell_cache = (prev_cells.size() == (size_t)cols * (size_t)(height / 2));
     const bool ov_cur = has_overlay && overlay_buffer.size() == (size_t)w * (size_t)height;
@@ -328,68 +385,122 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
         int cursor = -1;
         auto position = [&](int col) {
             if (cursor == col) return;
-            *dst++ = '\x1b'; *dst++ = '[';
-            if (cursor < 0) {
-                write_uint_raw(dst, y + 1);
-                if (col) { *dst++ = ';'; write_uint_raw(dst, col + 1); }
-                *dst++ = 'H'; // CUP defaults to column one.
-            } else {
-                const int skip = col - cursor;
-                if (skip != 1) write_uint_raw(dst, skip);
-                *dst++ = 'C';
+            // Spaces beat CUF only when they exactly reproduce the displayed cells.
+            if (!full && use_cell_cache && cursor >= 0 && col - cursor <= 3) {
+                // A single cached glyph costs no more than ESC[C. Reuse it
+                // only if both colors are already active, including inversion.
+                if (col == cursor + 1) {
+                    const auto& cell = prev_cells[row_cell_off + cursor];
+                    int mask = -1;
+                    if (cell_is_solid(cell)) {
+                        if (cell_solid_color(cell) == last_fg && last_fg != last_bg) mask = 15;
+                    } else if (cell.mask < 15) {
+                        if (cell.fg == last_fg && cell.bg == last_bg) mask = cell.mask;
+                        else if (cell.fg == last_bg && cell.bg == last_fg) mask = cell.mask ^ 15;
+                    }
+                    if (mask >= 0) {
+                        std::memcpy(dst, kQuadGlyphs[mask], 4);
+                        dst += 3;
+                        cursor = col;
+                        return;
+                    }
+                }
+                int k = cursor;
+                for (; k < col; ++k) {
+                    const auto& cell = prev_cells[row_cell_off + k];
+                    if (!cell_is_solid(cell) || cell_solid_color(cell) != last_bg) break;
+                }
+                if (k == col) {
+                    write_spans_raw(dst, col - cursor);
+                    cursor = col;
+                    return;
+                }
             }
+            write_ansi_position(dst, y, col, cursor);
             cursor = col;
         };
-        auto emit_solid_raw_tol = [&](Color c, int run, int tol, Color& emitted_fg, Color& emitted_bg, uint8_t& emitted_mask) {
-            if (last_bg == c || (tol && near_color(c, last_bg, tol))) {
-                write_spans_raw(dst, run);
-                emitted_fg = 0u; emitted_bg = last_bg; emitted_mask = 0;
-            } else if (run <= 7 && (last_fg == c || (tol && near_color(c, last_fg, tol)))) {
-                for (int i = 0; i < run; ++i) {
-                    std::memcpy(dst, kQuadGlyphs[15], 4);
-                    dst += 3;
+        // Delay one dirty run so two neighbours can share an SGR. Only adjust
+        // newly selected colors; never move a color already used by earlier cells.
+        struct Run { EncodedCell cell; int col, len, tol; } pending{};
+        auto flush = [&](const Run& next) {
+            if (!pending.len) return;
+            auto [cell, col, len, tol] = pending;
+            const bool adjacent = next.len && next.col == col + len;
+            const bool solid = cell.mask == 0;
+            position(col);
+            if (!solid) {
+                const int keep = near_color(cell.fg, last_fg, tol) + near_color(cell.bg, last_bg, tol);
+                const int flip = near_color(cell.fg, last_bg, tol) + near_color(cell.bg, last_fg, tol);
+                if (flip > keep) {
+                    std::swap(cell.fg, cell.bg);
+                    cell.mask ^= 15;
                 }
-                emitted_fg = last_fg; emitted_bg = 0u; emitted_mask = 15;
-            } else {
-                emit_bg(c);
-                write_spans_raw(dst, run);
-                emitted_fg = 0u; emitted_bg = c; emitted_mask = 0;
             }
+            auto select = [&](Color c, Color active, Color other) {
+                if (near_color(c, active, tol)) return active;
+                if (!adjacent || !tol || !next.tol || adaptive_encode_level >= 2) return c;
+                // Each channel midpoint lies inside both tolerance intervals.
+                auto share = [&](Color target) {
+                    return !near_color(target, other, next.tol) &&
+                           near_color(c, target, 2 * std::min(tol, next.tol));
+                };
+                Color target = next.cell.bg;
+                if (!share(target)) {
+                    if (!next.cell.mask || !share(next.cell.fg)) return c;
+                    target = next.cell.fg;
+                }
+                if (near_color(c, target, next.tol)) return c;
+                return (c & target) + (((c ^ target) & 0xfefefeu) >> 1);
+            };
+            if (solid && len <= 7 && !near_color(cell.bg, last_bg, tol) && near_color(cell.bg, last_fg, tol)) {
+                cell = {last_fg, 0, 15};
+            } else {
+                cell.bg = select(cell.bg, last_bg, last_fg);
+                if (!solid) {
+                    cell.fg = select(cell.fg, last_fg, cell.bg);
+                    emit_fg_bg(cell.fg, cell.bg);
+                } else if (adjacent && !next.cell.mask && next.len == 1 && cell.bg != last_bg &&
+                           !near_color(next.cell.bg, cell.bg, next.tol) && !near_color(next.cell.bg, last_fg, next.tol)) {
+                    // One combined SGR + space + full block costs the same bytes
+                    // as two background changes, but needs only one command.
+                    emit_fg_bg(next.cell.bg, cell.bg);
+                } else {
+                    emit_bg(cell.bg);
+                }
+            }
+            if (!cell.mask) write_spans_raw(dst, len);
+            else for (int k = 0; k < len; ++k) {
+                std::memcpy(dst, kQuadGlyphs[cell.mask], 4);
+                dst += 3;
+            }
+            cursor = col + len;
+            if (use_cell_cache) std::fill_n(prev_cells.data() + row_cell_off + col, len, cell);
+        };
+        auto queue = [&](EncodedCell cell, int col, int len, int tol) {
+            const Run next{cell, col, len, tol};
+            flush(next);
+            pending = next;
         };
         auto emit_solid_cells_tol = [&](Color c, int col_begin, int run, int tol) {
+            const EncodedCell cell{0, c, 0};
             if (full || !use_cell_cache) {
-                position(col_begin);
-                Color efg = 0, ebg = 0; uint8_t emask = 0;
-                emit_solid_raw_tol(c, run, tol, efg, ebg, emask);
-                cursor = col_begin + run;
-                if (use_cell_cache) {
-                    EncodedCell ec{ efg, ebg, emask };
-                    for (int k = 0; k < run; ++k) prev_cells[row_cell_off + (size_t)(col_begin + k)] = ec;
-                }
+                queue(cell, col_begin, run, tol);
                 return;
             }
-            int k = 0;
-            while (k < run) {
-                while (k < run) {
-                    const EncodedCell& pc = prev_cells[row_cell_off + (size_t)(col_begin + k)];
-                    if (pc.mask != 255 && cell_is_solid(pc) && near_color(cell_solid_color(pc), c, tol)) { ++k; continue; }
-                    break;
-                }
-                if (k >= run) break;
-                int sub_b = k;
-                while (k < run) {
-                    const EncodedCell& pc = prev_cells[row_cell_off + (size_t)(col_begin + k)];
-                    if (pc.mask != 255 && cell_is_solid(pc) && near_color(cell_solid_color(pc), c, tol)) break;
-                    ++k;
-                }
-                int sub_run = k - sub_b;
-                position(col_begin + sub_b);
-                Color efg = 0, ebg = 0; uint8_t emask = 0;
-                emit_solid_raw_tol(c, sub_run, tol, efg, ebg, emask);
-                cursor = col_begin + k;
-                EncodedCell ec{ efg, ebg, emask };
-                for (int j = sub_b; j < k; ++j) prev_cells[row_cell_off + (size_t)(col_begin + j)] = ec;
+            const int end = col_begin + run;
+            int first = col_begin;
+            for (int col = col_begin; col < end; ++col) {
+                const auto& old = prev_cells[row_cell_off + col];
+                if (!cell_is_solid(old) || !near_color(cell_solid_color(old), c, tol)) continue;
+                if (first < col) queue(cell, first, col - first, tol);
+                first = col + 1;
             }
+            if (first < end) queue(cell, first, end - first, tol);
+        };
+        auto emit_pair = [&](int col, Color fg, Color bg, int mask, int tol) {
+            const EncodedCell cell{fg, bg, (uint8_t)mask};
+            if (!full && use_cell_cache && cell_matches_tol(cell, prev_cells[row_cell_off + col], tol)) return;
+            queue(cell, col, 1, tol);
         };
         auto emit_quad_ex = [&](int col, Color c0, Color c1, Color c2, Color c3, int enc_level, int tol) {
             if (enc_level >= 2) {
@@ -411,121 +522,19 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
                     emit_solid_cells_tol(avg4_color(c0, c1, c2, c3), col, 1, tol);
                     return;
                 }
-                if (tol) {
-                    const bool keep_fg = near_color(fg, last_fg, tol);
-                    const bool keep_bg = near_color(bg, last_bg, tol);
-                    const bool flip_fg = near_color(fg, last_bg, tol);
-                    const bool flip_bg = near_color(bg, last_fg, tol);
-                    if (flip_fg + flip_bg > keep_fg + keep_bg) {
-                        std::swap(fg, bg); mask ^= 15;
-                        if (flip_bg) fg = last_fg;
-                        if (flip_fg) bg = last_bg;
-                    } else {
-                        if (keep_fg) fg = last_fg;
-                        if (keep_bg) bg = last_bg;
-                    }
-                } else if ((bg == last_fg) + (fg == last_bg) > (fg == last_fg) + (bg == last_bg)) {
-                    std::swap(fg, bg); mask ^= 15;
-                }
-                EncodedCell target{ fg, bg, (uint8_t)mask };
-                if (!full && use_cell_cache && cell_matches_tol(target, prev_cells[row_cell_off + (size_t)col], tol))
-                    return;
-                position(col);
-                emit_fg_bg(fg, bg);
-                std::memcpy(dst, kQuadGlyphs[mask], 4);
-                dst += 3;
-                cursor = col + 1;
-                if (use_cell_cache) prev_cells[row_cell_off + (size_t)col] = target;
+                emit_pair(col, fg, bg, mask, tol);
                 return;
             }
-            const Color cs[4] = { c0, c1, c2, c3 };
-            Color fg = c0, bg = c0;
-            bool has_second = false;
-            bool two_colors = true;
-            int mask = 1;
-            for (int k = 1; k < 4; ++k) {
-                if (cs[k] == fg) {
-                    mask |= (1 << k);
-                } else if (!has_second) {
-                    bg = cs[k];
-                    has_second = true;
-                } else if (cs[k] != bg) {
-                    two_colors = false;
-                    break;
-                }
-            }
-            if (!two_colors) {
-                const int r[4] = { (int)((c0 >> 16) & 0xFF), (int)((c1 >> 16) & 0xFF), (int)((c2 >> 16) & 0xFF), (int)((c3 >> 16) & 0xFF) };
-                const int g[4] = { (int)((c0 >> 8) & 0xFF), (int)((c1 >> 8) & 0xFF), (int)((c2 >> 8) & 0xFF), (int)((c3 >> 8) & 0xFF) };
-                const int b[4] = { (int)(c0 & 0xFF), (int)(c1 & 0xFF), (int)(c2 & 0xFF), (int)(c3 & 0xFF) };
-                auto d2 = [&](int i, int j) -> int {
-                    const int dr = r[i] - r[j], dg = g[i] - g[j], db = b[i] - b[j];
-                    return dr * dr + dg * dg + db * db;
-                };
-                int dist[4][4];
-                dist[0][0] = dist[1][1] = dist[2][2] = dist[3][3] = 0;
-                dist[0][1] = dist[1][0] = d2(0, 1);
-                dist[0][2] = dist[2][0] = d2(0, 2);
-                dist[0][3] = dist[3][0] = d2(0, 3);
-                dist[1][2] = dist[2][1] = d2(1, 2);
-                dist[1][3] = dist[3][1] = d2(1, 3);
-                dist[2][3] = dist[3][2] = d2(2, 3);
-
-                int best_d = dist[0][1], ia = 0, ib = 1;
-                if (dist[0][2] > best_d) { best_d = dist[0][2]; ia = 0; ib = 2; }
-                if (dist[0][3] > best_d) { best_d = dist[0][3]; ia = 0; ib = 3; }
-                if (dist[1][2] > best_d) { best_d = dist[1][2]; ia = 1; ib = 2; }
-                if (dist[1][3] > best_d) { best_d = dist[1][3]; ia = 1; ib = 3; }
-                if (dist[2][3] > best_d) { best_d = dist[2][3]; ia = 2; ib = 3; }
-
-                int fr = r[ia], fg_c = g[ia], fb = b[ia], fc = 1;
-                int br = r[ib], bg_c = g[ib], bb = b[ib], bc = 1;
-                mask = (1 << ia);
-                for (int k = 0; k < 4; ++k) {
-                    if (k == ia || k == ib) continue;
-                    if (dist[k][ia] <= dist[k][ib]) {
-                        mask |= (1 << k);
-                        fr += r[k]; fg_c += g[k]; fb += b[k]; ++fc;
-                    } else {
-                        br += r[k]; bg_c += g[k]; bb += b[k]; ++bc;
-                    }
-                }
-                fg = pack_avg(fr, fg_c, fb, fc);
-                bg = pack_avg(br, bg_c, bb, bc);
-            }
-            if (fg == bg || mask == 0 || mask == 15) {
-                emit_solid_cells_tol(mask ? fg : bg, col, 1, tol);
+            const auto [fg, bg, mask] = exact_quad(c0, c1, c2, c3);
+            if (!mask) {
+                emit_solid_cells_tol(bg, col, 1, tol);
                 return;
             }
             if (solid_tol && near_color(fg, bg, solid_tol)) {
                 emit_solid_cells_tol(avg4_color(c0, c1, c2, c3), col, 1, tol);
                 return;
             }
-            if (tol) {
-                const bool keep_fg = near_color(fg, last_fg, tol);
-                const bool keep_bg = near_color(bg, last_bg, tol);
-                const bool flip_fg = near_color(fg, last_bg, tol);
-                const bool flip_bg = near_color(bg, last_fg, tol);
-                if (flip_fg + flip_bg > keep_fg + keep_bg) {
-                    std::swap(fg, bg); mask ^= 15;
-                    if (flip_bg) fg = last_fg;
-                    if (flip_fg) bg = last_bg;
-                } else {
-                    if (keep_fg) fg = last_fg;
-                    if (keep_bg) bg = last_bg;
-                }
-            } else if ((bg == last_fg) + (fg == last_bg) > (fg == last_fg) + (bg == last_bg)) {
-                std::swap(fg, bg); mask ^= 15;
-            }
-            EncodedCell target{ fg, bg, (uint8_t)mask };
-            if (!full && use_cell_cache && cell_matches_tol(target, prev_cells[row_cell_off + (size_t)col], tol))
-                return;
-            position(col);
-            emit_fg_bg(fg, bg);
-            std::memcpy(dst, kQuadGlyphs[mask], 4);
-            dst += 3;
-            cursor = col + 1;
-            if (use_cell_cache) prev_cells[row_cell_off + (size_t)col] = target;
+            emit_pair(col, fg, bg, mask, tol);
         };
         auto emit_quad = [&](int col, Color c0, Color c1, Color c2, Color c3) {
             emit_quad_ex(col, c0, c1, c2, c3, adaptive_encode_level, tolerance);
@@ -639,6 +648,7 @@ Screen::draw_band_raw(int y_start, int y_end, bool full, char* base_ptr) {
             }
             if (begin >= 0) span(begin, cols);
         }
+        flush(Run{});
         if (old_top && (full || thresh == 0))
             std::memcpy(old_top, top, (size_t)w * 2 * sizeof(Color));
         if (old_ov_top && (full || row_ov_now || row_ov_prev)) {
@@ -663,6 +673,69 @@ Screen::draw_band(int y_start, int y_end, bool full, std::string& out) {
     out.resize(max_b);
     const size_t len = draw_band_raw(y_start, y_end, full, out.data());
     out.resize(len);
+}
+
+size_t Screen::refine_ansi(size_t max_bytes) {
+    const int cols = width / 2, rows = height / 2;
+    const size_t count = (size_t)cols * rows;
+    if (protocol != TerminalProtocol::Ansi || prev_protocol != protocol || adaptive_encode_level ||
+        cols <= 0 || rows <= 0 || count > (1u << 30) || width != prev_width || prev_cells.size() != count ||
+        buffer.size() != (size_t)width * height || prev_buffer.size() != buffer.size() || max_bytes < 80)
+        return 0;
+    const size_t initial = output_buf.size();
+    if (initial && !output_buf.ends_with("\x1b[?2026l")) return 0;
+    const bool overlay = has_overlay && overlay_buffer.size() == buffer.size();
+    const uint32_t domain = std::bit_ceil((uint32_t)count);
+    const uint32_t mask = domain - 1;
+    const int shift = std::max(1, int(std::bit_width(mask)) / 2);
+    const size_t limit = std::min<size_t>(64, (count + 31) / 32);
+    size_t changed = 0, remaining = initial ? max_bytes : max_bytes - 16;
+    for (uint32_t probe = 0; probe < std::min(domain, 512u) && changed < limit && remaining >= 64; ++probe) {
+        // Odd multipliers and xor-shifts permute the power-of-two domain.
+        // Skipping out-of-range indices visits every real cell once per cycle.
+        uint32_t id = (refine_cursor++ + 0x9e3779b9u) & mask;
+        id = ((id ^ (id >> shift)) * 0x7feb352du) & mask;
+        id = ((id ^ (id >> shift)) * 0x846ca68bu) & mask;
+        id ^= id >> shift;
+        if (id >= count) continue;
+        const int row = id / cols, col = id % cols;
+        const size_t i = (size_t)row * 2 * width + col * 2, j = i + width;
+        if (overlay && ((overlay_buffer[i] | overlay_buffer[i+1] | overlay_buffer[j] | overlay_buffer[j+1]) & 0xff000000u))
+            continue;
+        const auto exact = exact_quad(buffer[i], buffer[i+1], buffer[j], buffer[j+1]);
+        auto& old = prev_cells[id];
+        const bool same = exact.mask == 0
+            ? ((old.mask == 0 && old.bg == exact.bg) || (old.mask == 15 && old.fg == exact.bg))
+            : (old == exact || (old.mask == (exact.mask ^ 15) && old.bg == exact.fg && old.fg == exact.bg));
+        if (!same) {
+            char seq[64];
+            char* dst = seq;
+            write_ansi_position(dst, row, col, -1);
+            if (exact.mask) {
+                std::memcpy(dst, "\x1b[38;2;", 7); dst += 7;
+                write_rgb_raw(dst, exact.fg, true);
+                std::memcpy(dst, "48;2;", 5); dst += 5;
+            } else {
+                std::memcpy(dst, "\x1b[48;2;", 7); dst += 7;
+            }
+            write_rgb_raw(dst, exact.bg);
+            if (exact.mask) { std::memcpy(dst, kQuadGlyphs[exact.mask], 3); dst += 3; }
+            else *dst++ = ' ';
+            if (!changed) {
+                if (initial) output_buf.resize(initial - 8);
+                else output_buf.append("\x1b[?2026h");
+            }
+            output_buf.append(seq, size_t(dst - seq));
+            remaining -= size_t(dst - seq);
+            old = exact;
+            ++changed;
+        }
+        // The temporal threshold may have skipped these pixels entirely.
+        prev_buffer[i] = buffer[i]; prev_buffer[i+1] = buffer[i+1];
+        prev_buffer[j] = buffer[j]; prev_buffer[j+1] = buffer[j+1];
+    }
+    if (changed) output_buf.append("\x1b[?2026l");
+    return output_buf.size() - initial;
 }
 
 bool
@@ -1160,152 +1233,85 @@ Screen::draw_sixel() {
     output_buf.append("\x1b\\\x1b[?2026l");
 }
 
-void
-Screen::draw_ansi_half() {
-    if (width < 1 || height < 2 || buffer.size() != (size_t)width * (size_t)height) {
+void Screen::draw_ansi_half() { draw_ansi_blocks<true>(); }
+void Screen::draw_ansi_full() { draw_ansi_blocks<false>(); }
+
+template<bool Half>
+void Screen::draw_ansi_blocks() {
+    constexpr int step = Half ? 2 : 1;
+    const size_t pc = (size_t)width * height;
+    if (width < 1 || height < step || buffer.size() != pc) {
         prev_buffer.clear();
         output_buf.clear();
         return;
     }
     bool need_clear = false;
     const bool full = prepare_draw(&need_clear);
-    const int rows = height / 2;
-    const int tol = ansi_tolerance;
-    const size_t pc = (size_t)width * (size_t)height;
+    const int rows = height / step;
     const bool ov_cur = has_overlay && overlay_buffer.size() == pc;
     const bool ov_prev = !full && prev_has_overlay && prev_overlay_buffer.size() == pc;
-    auto close_rgb = [&](Color a, Color b, int lim) {
+    auto close_rgb = [](Color a, Color b, int lim) {
         if (a == b) return true;
-        if (lim == 0) return false;
-        return std::abs((int)((a >> 16) & 0xFF) - (int)((b >> 16) & 0xFF)) <= lim &&
-               std::abs((int)((a >> 8) & 0xFF) - (int)((b >> 8) & 0xFF)) <= lim &&
-               std::abs((int)(a & 0xFF) - (int)(b & 0xFF)) <= lim;
+        if (!lim || b > 0xffffffu) return false;
+        return std::abs(int(a >> 16) - int(b >> 16)) <= lim &&
+               std::abs(int((a >> 8) & 255) - int((b >> 8) & 255)) <= lim &&
+               std::abs(int(a & 255) - int(b & 255)) <= lim;
     };
     output_buf.clear();
-    output_buf.reserve((size_t)width * (size_t)rows * 16u + 64u);
+    output_buf.reserve((size_t)width * rows * (Half ? 16u : 12u) + 64u);
     output_buf.append(need_clear ? "\x1b[?2026h\x1b[2J\x1b[H" : (full ? "\x1b[?2026h\x1b[H" : "\x1b[?2026h"));
     Color last_fg = ~0u, last_bg = ~0u;
-    int cur_r = -1, cur_c = -1;
-    bool any = false;
-    char seq[64];
     for (int r = 0; r < rows; ++r) {
-        const size_t off = (size_t)(r * 2) * (size_t)width;
-        const Color* top = buffer.data() + off;
-        const Color* bot = top + (size_t)width;
-        Color* ptop = prev_buffer.data() + off;
-        Color* pbot = ptop + (size_t)width;
-        const Color* ovt = ov_cur ? overlay_buffer.data() + off : nullptr;
-        const Color* ovb = ovt ? ovt + (size_t)width : nullptr;
-        Color* povt = (prev_overlay_buffer.size() == pc) ? prev_overlay_buffer.data() + off : nullptr;
-        Color* povb = povt ? povt + (size_t)width : nullptr;
+        const size_t off = (size_t)r * step * width;
+        if (!full && !ov_cur && !ov_prev &&
+            std::memcmp(buffer.data()+off, prev_buffer.data()+off, (size_t)width * step * sizeof(Color)) == 0)
+            continue;
+        int cursor = -1;
         for (int c = 0; c < width; ++c) {
-            const Color ot = ovt ? ovt[c] : 0u;
-            const Color ob = ovb ? ovb[c] : 0u;
-            const Color pot = (ov_prev && povt) ? povt[c] : 0u;
-            const Color pob = (ov_prev && povb) ? povb[c] : 0u;
-            const Color ct = (ot & 0xFF000000u) ? (ot & 0xFFFFFFu) : top[c];
-            const Color cb = (ob & 0xFF000000u) ? (ob & 0xFFFFFFu) : bot[c];
-            const int cell_tol = ((ot | ob) & 0xFF000000u) ? 0 : tol;
-            const bool ov_changed = (ot != pot || ob != pob);
-            if (!full && !ov_changed && close_rgb(ct, ptop[c], cell_tol) && close_rgb(cb, pbot[c], cell_tol))
+            const size_t i = off + c, j = Half ? i + width : i;
+            const Color ot = ov_cur ? overlay_buffer[i] : 0;
+            const Color ob = ov_cur ? overlay_buffer[j] : 0;
+            const Color fg = (ot & 0xff000000u) ? ot & 0xffffffu : buffer[i];
+            const Color bg = (ob & 0xff000000u) ? ob & 0xffffffu : buffer[j];
+            const int tol = ((ot | ob) & 0xff000000u) ? 0 : ansi_tolerance;
+            if (!full && ot == (ov_prev ? prev_overlay_buffer[i] : 0) &&
+                ob == (ov_prev ? prev_overlay_buffer[j] : 0) &&
+                ((ob & 0xff000000u) || close_rgb(bg, prev_buffer[j], tol)) &&
+                (!Half || (ot & 0xff000000u) || close_rgb(fg, prev_buffer[i], tol)))
                 continue;
-            ptop[c] = top[c];
-            pbot[c] = bot[c];
-            if (povt) povt[c] = ot;
-            if (povb) povb[c] = ob;
-            any = true;
-            if (cur_r != r || cur_c != c) {
-                int len = std::snprintf(seq, sizeof(seq), "\x1b[%d;%dH", r + 1, c + 1);
-                output_buf.append(seq, (size_t)len);
+            if (ov_cur || ov_prev) {
+                prev_overlay_buffer[i] = ot;
+                prev_overlay_buffer[j] = ob;
             }
-            const bool need_fg = (last_fg == ~0u || !close_rgb(ct, last_fg, cell_tol));
-            const bool need_bg = (last_bg == ~0u || !close_rgb(cb, last_bg, cell_tol));
-            if (need_fg && need_bg) {
-                int len = std::snprintf(seq, sizeof(seq), "\x1b[38;2;%u;%u;%u;48;2;%u;%u;%um",
-                                        (ct >> 16) & 0xFF, (ct >> 8) & 0xFF, ct & 0xFF,
-                                        (cb >> 16) & 0xFF, (cb >> 8) & 0xFF, cb & 0xFF);
-                output_buf.append(seq, (size_t)len);
-                last_fg = ct; last_bg = cb;
-            } else if (need_fg) {
-                int len = std::snprintf(seq, sizeof(seq), "\x1b[38;2;%u;%u;%um",
-                                        (ct >> 16) & 0xFF, (ct >> 8) & 0xFF, ct & 0xFF);
-                output_buf.append(seq, (size_t)len);
-                last_fg = ct;
-            } else if (need_bg) {
-                int len = std::snprintf(seq, sizeof(seq), "\x1b[48;2;%u;%u;%um",
-                                        (cb >> 16) & 0xFF, (cb >> 8) & 0xFF, cb & 0xFF);
-                output_buf.append(seq, (size_t)len);
-                last_bg = cb;
+            // CUP (24 bytes), combined truecolor SGR (36), UTF-8 glyph (3), LUT padding.
+            char seq[72];
+            char* dst = seq;
+            write_ansi_position(dst, r, c, cursor);
+            cursor = c + 1;
+            const bool solid = !Half || fg == bg;
+            const bool change_fg = !solid && !close_rgb(fg, last_fg, tol);
+            const bool change_bg = !close_rgb(bg, last_bg, tol);
+            if (change_fg) {
+                std::memcpy(dst, "\x1b[38;2;", 7); dst += 7;
+                write_rgb_raw(dst, fg, change_bg);
+                last_fg = fg;
             }
-            output_buf.append("\xE2\x96\x80", 3); // U+2580 UPPER HALF BLOCK
-            cur_r = r;
-            cur_c = c + 1;
+            if (change_bg) {
+                if (change_fg) { std::memcpy(dst, "48;2;", 5); dst += 5; }
+                else { std::memcpy(dst, "\x1b[48;2;", 7); dst += 7; }
+                write_rgb_raw(dst, bg);
+                last_bg = bg;
+            }
+            if (solid) *dst++ = ' ';
+            else { std::memcpy(dst, "\xE2\x96\x80", 3); dst += 3; }
+            // Compare future deltas against displayed colors, not intermediate approximations.
+            prev_buffer[i] = solid ? last_bg : last_fg;
+            prev_buffer[j] = last_bg;
+            output_buf.append(seq, size_t(dst - seq));
         }
     }
     prev_has_overlay = ov_cur;
-    if (!any && !full) output_buf.clear();
-    else output_buf.append("\x1b[?2026l");
-}
-
-void
-Screen::draw_ansi_full() {
-    if (width < 1 || height < 1 || buffer.size() != (size_t)width * (size_t)height) {
-        prev_buffer.clear();
-        output_buf.clear();
-        return;
-    }
-    bool need_clear = false;
-    const bool full = prepare_draw(&need_clear);
-    const int tol = ansi_tolerance;
-    const size_t pc = (size_t)width * (size_t)height;
-    const bool ov_cur = has_overlay && overlay_buffer.size() == pc;
-    const bool ov_prev = !full && prev_has_overlay && prev_overlay_buffer.size() == pc;
-    auto close_rgb = [&](Color a, Color b, int lim) {
-        if (a == b) return true;
-        if (lim == 0) return false;
-        return std::abs((int)((a >> 16) & 0xFF) - (int)((b >> 16) & 0xFF)) <= lim &&
-               std::abs((int)((a >> 8) & 0xFF) - (int)((b >> 8) & 0xFF)) <= lim &&
-               std::abs((int)(a & 0xFF) - (int)(b & 0xFF)) <= lim;
-    };
-    output_buf.clear();
-    output_buf.reserve((size_t)width * (size_t)height * 12u + 64u);
-    output_buf.append(need_clear ? "\x1b[?2026h\x1b[2J\x1b[H" : (full ? "\x1b[?2026h\x1b[H" : "\x1b[?2026h"));
-    Color last_bg = ~0u;
-    int cur_r = -1, cur_c = -1;
-    bool any = false;
-    char seq[48];
-    for (int r = 0; r < height; ++r) {
-        const size_t off = (size_t)r * (size_t)width;
-        const Color* row = buffer.data() + off;
-        Color* prow = prev_buffer.data() + off;
-        const Color* ovr = ov_cur ? overlay_buffer.data() + off : nullptr;
-        Color* povr = (prev_overlay_buffer.size() == pc) ? prev_overlay_buffer.data() + off : nullptr;
-        for (int c = 0; c < width; ++c) {
-            const Color ov = ovr ? ovr[c] : 0u;
-            const Color pov = (ov_prev && povr) ? povr[c] : 0u;
-            Color cb = (ov & 0xFF000000u) ? (ov & 0xFFFFFFu) : row[c];
-            const int cell_tol = (ov & 0xFF000000u) ? 0 : tol;
-            if (!full && ov == pov && close_rgb(cb, prow[c], cell_tol)) continue;
-            prow[c] = row[c];
-            if (povr) povr[c] = ov;
-            any = true;
-            if (cur_r != r || cur_c != c) {
-                int len = std::snprintf(seq, sizeof(seq), "\x1b[%d;%dH", r + 1, c + 1);
-                output_buf.append(seq, (size_t)len);
-            }
-            if (last_bg == ~0u || !close_rgb(cb, last_bg, cell_tol)) {
-                int len = std::snprintf(seq, sizeof(seq), "\x1b[48;2;%u;%u;%um",
-                                        (cb >> 16) & 0xFF, (cb >> 8) & 0xFF, cb & 0xFF);
-                output_buf.append(seq, (size_t)len);
-                last_bg = cb;
-            }
-            output_buf.push_back(' ');
-            cur_r = r;
-            cur_c = c + 1;
-        }
-    }
-    prev_has_overlay = ov_cur;
-    if (!any && !full) output_buf.clear();
+    if (!full && output_buf.size() == 8) output_buf.clear();
     else output_buf.append("\x1b[?2026l");
 }
 

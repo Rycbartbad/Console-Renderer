@@ -55,6 +55,8 @@ class Screen {
     [[nodiscard]] virtual bool depth_test(int x, int y, float z) const;
     void clear();
     void draw();
+    // Append scattered exact corrections to the most recent ANSI draw, within a byte limit.
+    size_t refine_ansi(size_t max_bytes);
     void draw_ansi_half();
     void draw_ansi_full();
     void draw_kitty();
@@ -103,6 +105,7 @@ class Screen {
     // Optional per-tile visibility attachment. Write only lanes that actually
     // committed depth, so transparent texels cannot steal motion from behind.
   private:
+    template<bool Half> void draw_ansi_blocks();
     std::vector<const MotionTriangle*> motion_hits;
     const MotionTriangle* current_motion = nullptr;
   public:
@@ -134,6 +137,8 @@ class Screen {
         uint8_t mask = 255;
         bool operator==(const EncodedCell&) const = default;
     };
+    static EncodedCell exact_quad(Color c0, Color c1, Color c2, Color c3);
+    uint32_t refine_cursor = 0;
     bool prepare_draw(bool* out_clear = nullptr);
     std::vector<char> draw_scratch;
     std::vector<EncodedCell> prev_cells;

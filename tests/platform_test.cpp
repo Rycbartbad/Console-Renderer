@@ -54,6 +54,18 @@ static void redirected_output() {
             baseline.draw();
             expected += baseline.output_buf;
         }
+        if (i == 0) {
+            // This change is below the temporal threshold, but would qualify
+            // for exact refinement if the first frame were not blocking output.
+            stalled.set_adaptive_ansi(true);
+            stalled.set_color_threshold(2);
+            stalled.set_fog(true, {11, 30, 80});
+            stalled.render_frame();
+            CHECK(profile.refinement_bytes == 0 && profile.ansi_bytes == 0);
+            CHECK(screen->prev_buffer == baseline.prev_buffer);
+            stalled.set_color_threshold(0);
+            stalled.set_adaptive_ansi(false);
+        }
     }
     CHECK(skipped > 0);
     std::thread reader([&] {

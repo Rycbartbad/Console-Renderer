@@ -532,13 +532,14 @@ static void setup_renderer(Renderer& r, const std::vector<Mesh>& chunks, const s
 }
 
 int main(int argc, char** argv) {
-    bool bench_mode = false, ssao = true;
-    bool adaptive_ansi = false, scroll_comp = false;
+    bool bench_mode = false, bench_ansi = false, ssao = true;
+    bool adaptive_ansi = true, scroll_comp = false;
     int ansi_tolerance = 4;
     double duration_sec = 0.0;
     TerminalProtocol proto = TerminalProtocol::Ansi;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--bench") == 0) bench_mode = true;
+        else if (strcmp(argv[i], "--bench-ansi") == 0) bench_mode = bench_ansi = true;
         else if (strcmp(argv[i], "--ssao") == 0) ssao = true;
         else if (strcmp(argv[i], "--no-ssao") == 0) ssao = false;
         else if (strcmp(argv[i], "--ansi-tolerance") == 0 && i + 1 < argc)
@@ -600,11 +601,13 @@ int main(int argc, char** argv) {
         std::vector<std::pair<int, int>> res_list = {
             {640, 160}, {960, 240}, {1280, 320}, {1600, 400}, {1920, 480}
         };
+        if (bench_ansi) res_list = {{320, 100}, {640, 160}, {960, 240}};
         for (auto [w, h] : res_list) {
             Renderer r(Renderer::Output::Offscreen);
             setup_renderer(r, chunks, sky);
             r.set_ssao(ssao, 5.0f, 1.35f);
             r.set_resolution(w, h);
+            r.set_ansi_tolerance(ansi_tolerance);
             r.set_profiling(true);
             r.launch();
             for (int i = 0; i < 4; ++i) {
@@ -613,6 +616,8 @@ int main(int argc, char** argv) {
                 r.render_frame();
             }
             const int frames = 40;
+            size_t bytes = 0, commands = 0;
+            if (bench_ansi) r.get_screen()->draw();
             std::vector<double> times;
             times.reserve(frames);
             Renderer::FrameProfile psum{};
@@ -622,6 +627,14 @@ int main(int argc, char** argv) {
                 auto t0 = std::chrono::high_resolution_clock::now();
                 r.render_frame();
                 auto t1 = std::chrono::high_resolution_clock::now();
+                if (bench_ansi) {
+                    auto* screen = r.get_screen();
+                    screen->draw();
+                    const auto& text = screen->output_buf;
+                    bytes += text.size();
+                    commands += std::count(text.begin(), text.end(), '\x1b');
+                    continue;
+                }
                 times.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
                 const auto& lp = r.get_last_profile();
                 psum.cull_ms += lp.cull_ms;
@@ -633,6 +646,11 @@ int main(int argc, char** argv) {
                 psum.fxaa_ms += lp.fxaa_ms;
                 psum.draw_band_ms += lp.draw_band_ms;
                 psum.io_ms += lp.io_ms;
+            }
+            if (bench_ansi) {
+                std::printf("ANSI %dx%d cells tol=%d: %.1f bytes/frame, %.1f sequences/frame\n",
+                            w/2, h/2, ansi_tolerance, double(bytes)/frames, double(commands)/frames);
+                continue;
             }
             double sum = 0.0;
             for (double t : times) sum += t;

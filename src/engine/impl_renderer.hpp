@@ -837,9 +837,46 @@ void Renderer::build_ssao() {
         }
     });
     // Depth-aware cross filter: never spread a dark contact over a sky pixel.
+#if RENDER_ENGINE_HAS_AVX2
+    auto filter8 = [&](size_t i) {
+        const auto q = _mm256_loadu_ps(ao_depth.data() + i);
+        const auto live = _mm256_cmp_ps(q, v(0), _CMP_GT_OQ);
+        if (!_mm256_movemask_ps(live)) {
+            _mm256_storeu_ps(ao_visibility.data() + i, v(1));
+            return;
+        }
+        const auto range = _mm256_mul_ps(_mm256_mul_ps(v(0.18f * ao_radius), q), q);
+        const auto inv_range = _mm256_div_ps(v(1), _mm256_max_ps(range, v(1e-12f)));
+        auto total = _mm256_mul_ps(v(2), _mm256_loadu_ps(ao_raw.data() + i));
+        auto weight = v(2);
+        auto tap = [&](size_t j) {
+            const auto depth = _mm256_loadu_ps(ao_depth.data() + j);
+            const auto diff = _mm256_andnot_ps(v(-0.0f), _mm256_sub_ps(q, depth));
+            const auto f = _mm256_max_ps(_mm256_sub_ps(v(1), _mm256_mul_ps(diff, inv_range)), v(0));
+            const auto valid = _mm256_and_ps(f, _mm256_cmp_ps(depth, v(0), _CMP_GT_OQ));
+            total = _mm256_add_ps(total, _mm256_mul_ps(valid, _mm256_loadu_ps(ao_raw.data() + j)));
+            weight = _mm256_add_ps(weight, valid);
+        };
+        tap(i-1); tap(i+1); tap(i-w); tap(i+w);
+        auto visibility = _mm256_div_ps(total, weight);
+        if (thin) {
+            const auto opacity = _mm256_loadu_ps(ao_opacity.data() + i);
+            const auto attenuated = _mm256_sub_ps(v(1), _mm256_mul_ps(_mm256_sub_ps(v(1), visibility), opacity));
+            visibility = _mm256_blendv_ps(visibility, attenuated, _mm256_cmp_ps(opacity, v(1), _CMP_LT_OQ));
+        }
+        _mm256_storeu_ps(ao_visibility.data() + i, _mm256_blendv_ps(v(1), visibility, live));
+    };
+#endif
     parallel_rows(h, [&](int first, int last) {
         for (int y = first; y < last; ++y) for (int x = 0; x < w; ++x) {
             const size_t i = (size_t)y * w + x;
+#if RENDER_ENGINE_HAS_AVX2
+            if (x > 0 && x + 8 < w && y > 0 && y + 1 < h) {
+                filter8(i);
+                x += 7;
+                continue;
+            }
+#endif
             const float q = ao_depth[i];
             if (!(q > 0)) { ao_visibility[i] = 1.0f; continue; }
             float total = 2.0f * ao_raw[i], weight = 2.0f;
@@ -1470,6 +1507,22 @@ Renderer::composite_layers() {
     }
 }
 
+// Protected by io_mtx. Back off immediately on slow writes, recover gradually.
+void Renderer::record_write(size_t bytes, double ms) {
+    const double rate = std::clamp(bytes / std::max(0.05, ms), 128.0, 65536.0);
+    io_bytes_per_ms = std::min(rate, io_bytes_per_ms * 1.25);
+    if (ms > 3.0) refine_after = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+}
+
+size_t Renderer::refinement_budget(size_t normal_bytes) {
+    std::lock_guard<std::mutex> lock(io_mtx);
+    if (io_writing || io_has_pending || std::chrono::steady_clock::now() < refine_after) return 0;
+    // Only spend slack when the primary delta costs under 1 ms. Reserve a
+    // margin for the extra absolute cursor moves in scattered corrections.
+    if (normal_bytes >= io_bytes_per_ms) return 0;
+    return (size_t)std::min(2048.0, io_bytes_per_ms * 0.75);
+}
+
 void
 Renderer::wait_io_idle() {
     std::unique_lock<std::mutex> lock(io_mtx);
@@ -1478,6 +1531,7 @@ Renderer::wait_io_idle() {
 
 void
 Renderer::composite_frame() {
+    last_profile.refinement_bytes = 0;
     using Clock = std::chrono::steady_clock;
     auto prof_now = [&]() -> Clock::time_point {
         return profiling_enabled ? Clock::now() : Clock::time_point{};
@@ -1660,6 +1714,10 @@ Renderer::composite_frame() {
         }
         if (screen.output_buf.size() == 16 && scroll_prefix.empty()) screen.output_buf.clear();
     }
+    if (adaptive_ansi_enabled && match && !screen.adaptive_encode_level && scroll_prefix.empty()) {
+        const size_t budget = refinement_budget(screen.output_buf.size());
+        if (budget) last_profile.refinement_bytes = screen.refine_ansi(budget);
+    }
     }
     auto tc2 = prof_now();
     last_profile.draw_band_ms = prof_ms(tc1, tc2);
@@ -1685,7 +1743,11 @@ Renderer::composite_frame() {
     }
     if (!handed_to_io) {
         wait_io_idle();
+        const auto start = Clock::now();
         screen.show();
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        std::lock_guard<std::mutex> lock(io_mtx);
+        record_write(screen.output_buf.size(), ms);
     }
     auto tc3 = prof_now();
     const double submit_io_ms = prof_ms(tc2, tc3);
@@ -2011,16 +2073,18 @@ Renderer::io_loop() {
             io_writing = true;
             io_done_cv.notify_all();
         }
+        double wms = 0.0;
         if (!io_active_buf.empty()) {
             auto wt0 = std::chrono::steady_clock::now();
             platform::console_write(io_active_buf.data(), io_active_buf.size());
             auto wt1 = std::chrono::steady_clock::now();
-            double wms = std::chrono::duration<double, std::milli>(wt1 - wt0).count();
+            wms = std::chrono::duration<double, std::milli>(wt1 - wt0).count();
             io_last_write_ms.store(wms, std::memory_order_relaxed);
             io_had_recent_write.store(true, std::memory_order_relaxed);
         }
         {
             std::lock_guard<std::mutex> lock(io_mtx);
+            if (!io_active_buf.empty()) record_write(io_active_buf.size(), wms);
             io_writing = false;
             io_done_cv.notify_all();
         }

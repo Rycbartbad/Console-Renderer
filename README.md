@@ -159,8 +159,17 @@ measure rendering without terminal encoding or output.
 Both the interactive scene and `--bench` enable SSAO by default. Pass `--no-ssao`
 to disable it. The benchmark reports `ssao` separately in ms.
 Pass `--sixel`, `--kitty`, `--half`, `--full`, `--quarter`, or `--auto-protocol`
-to switch terminal output modes, and `--adaptive` to enable motion-adaptive
-ANSI block encoding.
+to switch terminal output modes. `Project` and `VillageDemo` enable motion-adaptive
+encoding by default in ANSI quarter-block mode. Pass `--no-adaptive` to disable
+it or `--adaptive` to enable it explicitly.
+
+When output is idle, adaptive ANSI progressively redraws scattered scene cells
+using the zero-tolerance quarter-block encoder. Each frame adds at most 64 cells
+and 2 KiB, scaled down using measured write throughput. Refinement pauses while
+the writer is busy, during coarse motion encoding, and for 100 ms after writes
+over 3 ms. `FrameProfile::refinement_bytes` is included in `ansi_bytes`.
+On Windows, build the `console_bench` target with `BUILD_TESTING=ON` and run
+`console_bench --refine` to measure correction latency in `console_refine.log`.
 
 ## Examples
 

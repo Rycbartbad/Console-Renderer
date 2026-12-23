@@ -119,6 +119,7 @@ class Renderer {
         size_t ansi_bytes = 0;
         double io_ms = 0.0;
         bool presentation_skipped = false;
+        size_t refinement_bytes = 0;
     };
     void set_profiling(bool enabled) { profiling_enabled = enabled; }
     const FrameProfile& get_last_profile() const { return last_profile; }
@@ -166,6 +167,8 @@ class Renderer {
     void run_geom_slice(int worker_idx);
     void worker_loop(int thread_id);
     void io_loop();
+    void record_write(size_t bytes, double ms);
+    size_t refinement_budget(size_t normal_bytes);
     void frustum_cull(const Mat4& vm);
     bool hiz_cam_static = false;
     uint64_t hiz_scene_hash = 0;
@@ -357,6 +360,8 @@ class Renderer {
     bool async_io_enabled{ true };
     bool skip_busy_frames{ false };
     std::atomic<double> io_last_write_ms{ 0.0 };
+    double io_bytes_per_ms = 1024.0;
+    std::chrono::steady_clock::time_point refine_after{};
     std::atomic<bool> io_had_recent_write{ false };
     std::vector<Tile> tiles;
     int cached_tile_w = 0, cached_tile_h = 0;

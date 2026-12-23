@@ -28,10 +28,118 @@ static void test_ansi_spans() {
     assert(s.output_buf.find("48;2;48;48;53m") != std::string::npos); // no tolerance drift
     s.ansi_tolerance = 0; s.draw();
     assert(s.output_buf == exact);
+    for (int x = 0; x < 6; ++x) cell(x, 0x123456);
+    s.draw();
+    cell(0, 0); cell(3, 0); s.draw();
+    assert(s.output_buf.find("\x1b[2C") != std::string::npos);
+    cell(0, 0x123456); cell(3, 0x123456); s.draw();
+    assert(s.output_buf == "\x1b[?2026h\x1b[1H\x1b[48;2;18;52;86m    \x1b[?2026l");
+}
+
+static void test_ansi_lookahead() {
+    Screen s;
+    s.width = 8; s.height = 2; s.clear();
+    auto cell = [&](int col, Color top, Color bottom) {
+        s.buffer[col*2] = s.buffer[col*2+1] = top;
+        s.buffer[col*2+8] = s.buffer[col*2+9] = bottom;
+    };
+    for (int col = 0; col < 4; ++col) {
+        const Color c = col % 2 ? 0xabcdef : 0x123456;
+        cell(col, c, c);
+    }
+    s.draw();
+    assert(s.output_buf.find("\x1b[38;2;171;205;239;48;2;18;52;86m \xe2\x96\x88 \xe2\x96\x88") != std::string::npos);
+    // Both channels can share their midpoint at the tolerance boundary.
+    s.ansi_tolerance = 4;
+    cell(0, 0x102030, 0xb0c0d0);
+    cell(1, 0x182838, 0xb8c8d8);
+    cell(2, 0x192939, 0xb9c9d9);
+    s.draw();
+    assert(s.output_buf.find("38;2;20;36;52;48;2;180;196;212m\xe2\x96\x80\xe2\x96\x80\x1b[") != std::string::npos);
+    // Delta comparison must use the actual midpoint, not either source color.
+    cell(0, 0x0f1f2f, 0xafbfcf);
+    s.draw();
+    assert(s.output_buf.find("38;2;15;31;47;48;2;175;191;207m") != std::string::npos);
+    s.ansi_tolerance = 0;
+    cell(0, 0, 0); cell(1, 0x123456, 0xabcdef); cell(2, 0, 0);
+    s.draw();
+    cell(0, 0xabcdef, 0x123456); cell(2, 0xabcdef, 0x123456);
+    s.draw();
+    assert(s.output_buf.find("\xe2\x96\x80\xe2\x96\x84\xe2\x96\x80") != std::string::npos);
+}
+
+static void test_idle_refinement() {
+    Screen s;
+    s.width = 80; s.height = 48; s.clear();
+    s.ansi_tolerance = 4;
+    s.color_diff_threshold = 3;
+    s.draw();
+    std::fill(s.buffer.begin(), s.buffer.end(), 0x020202u);
+    s.draw();
+    assert(s.refine_ansi(16) == 0);
+    s.adaptive_encode_level = 1;
+    assert(s.refine_ansi(2048) == 0);
+    s.adaptive_encode_level = 0;
+    int corrections = 0;
+    for (int frame = 0; frame < 80; ++frame) {
+        s.draw();
+        s.output_buf.clear(); // Renderer trims the unchanged frame.
+        const size_t bytes = s.refine_ansi(1024);
+        assert(bytes == s.output_buf.size() && bytes <= 1024);
+        if (!bytes) continue;
+        assert(s.output_buf.starts_with("\x1b[?2026h") && s.output_buf.ends_with("\x1b[?2026l"));
+        const auto n = std::count(s.output_buf.begin(), s.output_buf.end(), 'H');
+        assert(n > 0 && n <= 30);
+        corrections += int(n);
+        if (!frame) {
+            unsigned quadrants = 0;
+            for (int y = 0; y < s.height; y += 2) for (int x = 0; x < s.width; x += 2)
+                if (s.prev_buffer[y*s.width+x]) quadrants |= 1u << ((x >= 40) + 2*(y >= 24));
+            assert(quadrants == 15);
+        }
+    }
+    assert(corrections == 40*24 && s.prev_buffer == s.buffer);
+    assert(s.refine_ansi(2048) == 0);
+
+    Screen mixed;
+    mixed.width = 4; mixed.height = 2; mixed.ansi_tolerance = 4;
+    mixed.buffer = {0x404040,0x404040,0,0, 0x484848,0x484848,0,0};
+    mixed.set_overlay_pixel(2, 0, 0x112233);
+    mixed.draw();
+    const auto initial = mixed.output_buf.size();
+    const size_t added = mixed.refine_ansi(128);
+    assert(added > 0 && mixed.output_buf.size() == initial + added);
+    assert(mixed.output_buf.ends_with("\x1b[1H\x1b[38;2;64;64;64;48;2;72;72;72m\xe2\x96\x80\x1b[?2026l"));
+    assert(mixed.refine_ansi(128) == 0); // No repeat and no overlay overwrite.
+    mixed.draw();
+    assert(mixed.output_buf == "\x1b[?2026h\x1b[?2026l");
+}
+
+static void test_block_output() {
+    for (auto mode : {TerminalProtocol::AnsiHalf, TerminalProtocol::AnsiFull}) {
+        Screen s;
+        s.protocol = mode;
+        s.width = 320; s.height = 2;
+        s.clear(); s.draw();
+        s.set_overlay_pixel(0, 0, 0xffffff);
+        s.set_overlay_pixel(319, 0, 0xffffff);
+        s.draw();
+        assert(s.output_buf.find("\x1b[318C") != std::string::npos);
+        s.buffer[0] = 0x010203;
+        s.draw();
+        assert(s.output_buf.empty());
+        s.clear_overlay(); s.draw();
+        assert(s.output_buf.find(";2;1;2;3") != std::string::npos);
+        s.draw();
+        assert(s.output_buf.empty());
+    }
 }
 
 int main() {
     test_ansi_spans();
+    test_ansi_lookahead();
+    test_idle_refinement();
+    test_block_output();
     Screen s;
     s.width = 4;
     s.height = 2;
@@ -156,7 +264,14 @@ int main() {
     ps.width = 4; ps.height = 4;
     ps.buffer.assign(16, 0x112233u);
     ps.draw();
-    assert(ps.output_buf.find("\xE2\x96\x80") != std::string::npos);
+    assert(ps.output_buf.find("\x1b[48;2;17;34;51m    ") != std::string::npos);
+    ps.buffer[0] = 0xff0000;
+    ps.buffer[1] = 0x00ff00;
+    ps.buffer[6] = 0x0000ff;
+    ps.buffer[2] = ps.buffer[1];
+    ps.draw();
+    assert(ps.output_buf == "\x1b[?2026h\x1b[1H\x1b[38;2;255;0;0;48;2;17;34;51m\xE2\x96\x80"
+                            "\x1b[38;2;0;255;0m\xE2\x96\x80\x1b[48;2;0;0;255m\xE2\x96\x80\x1b[?2026l");
     ps.draw();
     assert(ps.output_buf.empty());
 

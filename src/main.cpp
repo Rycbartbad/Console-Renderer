@@ -429,7 +429,7 @@ static void update_showcase_camera(Camera& cam, const SceneSpec& spec, float t) 
 }
 
 int main(int argc, char** argv) {
-    bool bench_mode = false, ssao = true, adaptive = false;
+    bool bench_mode = false, ssao = true, adaptive = true;
     int ansi_tolerance = 4;
     int start_scene = 0;
     double interval_override = 0.0;
@@ -447,6 +447,7 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--full") == 0 || strcmp(argv[i], "--ansi-full") == 0) proto = TerminalProtocol::AnsiFull;
         else if (strcmp(argv[i], "--auto-protocol") == 0) proto = Renderer::detect_terminal_protocol();
         else if (strcmp(argv[i], "--adaptive") == 0) adaptive = true;
+        else if (strcmp(argv[i], "--no-adaptive") == 0) adaptive = false;
         else if (strcmp(argv[i], "--ansi-tolerance") == 0 && i + 1 < argc)
             ansi_tolerance = std::clamp(std::atoi(argv[++i]), 0, 32);
         else if (strcmp(argv[i], "--interval") == 0 && i + 1 < argc)
